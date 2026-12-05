@@ -10,7 +10,7 @@ Loads WiMANS CSI data and extracts M=6 target slots from source_split.csv:
 
 import os
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -97,6 +97,70 @@ def extract_target_slots(row: pd.Series, num_slots: int = 6) -> torch.Tensor:
     return torch.tensor(slots, dtype=torch.long)
 
 
+def _extract_session_id(label: str) -> str:
+    """Extracts the recording session ID from a WiMANS clip label (e.g. act_12_3 -> '12')."""
+    parts = str(label).split("_")
+    return parts[1] if len(parts) > 1 else parts[0]
+
+
+def filter_mapped_activities(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Filters out any CSV row containing unmapped activity labels (e.g. 'jump', 'rotation')
+    across user_1_activity .. user_6_activity so they are never silently mapped to class 0.
+    """
+    act_cols = [f"user_{i}_activity" for i in range(1, 7) if f"user_{i}_activity" in df.columns]
+    if not act_cols or len(df) == 0:
+        return df.reset_index(drop=True)
+
+    valid_mask = pd.Series(True, index=df.index)
+    for col in act_cols:
+        series = df[col]
+        non_null = series.notna()
+        if non_null.any():
+            cleaned = series[non_null].astype(str).str.strip().str.lower()
+            is_unmapped = (cleaned != "") & (cleaned != "nan") & (~cleaned.isin(ACTIVITY_TO_CLASS))
+            valid_mask.loc[cleaned.index[is_unmapped]] = False
+
+    return df.loc[valid_mask].reset_index(drop=True)
+
+
+def split_by_session(
+    df: pd.DataFrame,
+    val_ratio: float = 0.15,
+    seed: int = 42,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Deterministically splits an annotation DataFrame into (train_df, val_df) grouped by
+    recording session ID (`row["label"].split("_")[1]`) so clips from the same session
+    never leak across train/val or adapt/test splits.
+    """
+    if len(df) == 0:
+        return df.reset_index(drop=True), df.iloc[0:0].copy()
+
+    session_ids = df["label"].astype(str).map(_extract_session_id)
+    unique_sessions = sorted(session_ids.unique())
+
+    if len(unique_sessions) <= 1 or val_ratio <= 0.0:
+        return df.reset_index(drop=True), df.iloc[0:0].copy()
+
+    rng = np.random.default_rng(seed)
+    shuffled_sessions = list(unique_sessions)
+    rng.shuffle(shuffled_sessions)
+
+    n_val = min(len(shuffled_sessions) - 1, max(1, int(round(len(shuffled_sessions) * val_ratio))))
+    val_sessions = set(shuffled_sessions[:n_val])
+
+    is_val = session_ids.isin(val_sessions)
+    train_df = df.loc[~is_val].reset_index(drop=True)
+    val_df = df.loc[is_val].reset_index(drop=True)
+    return train_df, val_df
+
+
+def _is_kaggle_env() -> bool:
+    """Returns True when executing inside a Kaggle notebook/kernel environment."""
+    return bool(os.environ.get("KAGGLE_KERNEL_RUN_TYPE")) or os.path.exists("/kaggle")
+
+
 class MultiUserCSIDatasetWithPreprocessing(Dataset):
     """
     Multi-user CSI Dataset with preprocessing matching Member 1 and Member 2 contract:
@@ -106,7 +170,7 @@ class MultiUserCSIDatasetWithPreprocessing(Dataset):
 
     def __init__(
         self,
-        annotation_file: str,
+        annotation_file: Optional[Union[str, Path, pd.DataFrame]] = None,
         data_dir: Optional[str] = None,
         fixed_length: int = 3000,
         num_slots: int = 6,
@@ -115,9 +179,29 @@ class MultiUserCSIDatasetWithPreprocessing(Dataset):
         auto_download: bool = True,
         transform=None,
         strict: bool = False,
+        annotations_df: Optional[pd.DataFrame] = None,
+        use_cache: bool = True,
+        cache_dir: Optional[str] = None,
+        max_ram_cache_mb: int = 2048,
     ):
         self.annotation_file = annotation_file
-        self.annotations = pd.read_csv(annotation_file)
+        if annotations_df is not None:
+            raw_annotations = annotations_df.copy()
+        elif isinstance(annotation_file, pd.DataFrame):
+            raw_annotations = annotation_file.copy()
+        elif annotation_file is not None:
+            raw_annotations = pd.read_csv(annotation_file)
+        else:
+            raise ValueError("Either annotation_file or annotations_df must be provided.")
+
+        self.num_raw_rows = len(raw_annotations)
+        self.annotations = filter_mapped_activities(raw_annotations)
+        self.num_filtered_out = self.num_raw_rows - len(self.annotations)
+        if self.num_filtered_out > 0:
+            print(
+                f"[Dataset] Filtered out {self.num_filtered_out} rows with unmapped activities "
+                f"({len(self.annotations)}/{self.num_raw_rows} remaining)."
+            )
 
         # Resolve dataset target path (seamlessly searching data/raw/WiMANS and data/processed/WiMANS)
         raw_path = PROJECT_ROOT / "data" / "raw" / "WiMANS"
@@ -145,6 +229,20 @@ class MultiUserCSIDatasetWithPreprocessing(Dataset):
         self.transform = transform
         self.strict = strict
 
+        # Configure preprocessed float16 cache (RAM and/or /tmp/capa_fi_cache on Kaggle)
+        self.use_cache = use_cache
+        self._ram_cache: Dict[str, np.ndarray] = {}
+        self._ram_cache_bytes: int = 0
+        self._max_ram_cache_bytes: int = max(0, int(max_ram_cache_mb)) * 1024 * 1024
+        self.disk_cache_dir: Optional[Path] = None
+        if self.use_cache:
+            if cache_dir is not None:
+                self.disk_cache_dir = Path(cache_dir)
+            elif _is_kaggle_env() and not os.environ.get("PYTEST_CURRENT_TEST"):
+                self.disk_cache_dir = Path("/tmp/capa_fi_cache")
+            if self.disk_cache_dir is not None:
+                self.disk_cache_dir.mkdir(parents=True, exist_ok=True)
+
         npy_count = len(list(self.data_dir.glob("*.npy"))) if self.data_dir.exists() else 0
         if npy_count > 0:
             print(f"[Dataset] Found {npy_count} real .npy files in {self.data_dir}.")
@@ -163,6 +261,48 @@ class MultiUserCSIDatasetWithPreprocessing(Dataset):
     def __len__(self) -> int:
         return len(self.annotations)
 
+    def _store_ram_cache(self, cache_key: str, arr_f16: np.ndarray) -> None:
+        """Caches a preprocessed float16 array in RAM while respecting the memory budget."""
+        if not self.use_cache or self._max_ram_cache_bytes <= 0 or cache_key in self._ram_cache:
+            return
+        nbytes = int(arr_f16.nbytes)
+        if self._ram_cache_bytes + nbytes <= self._max_ram_cache_bytes:
+            self._ram_cache[cache_key] = arr_f16
+            self._ram_cache_bytes += nbytes
+
+    def _preprocess_csi_file(self, file_path: Path) -> np.ndarray:
+        """Loads and normalizes a raw .npy CSI file into shape [C, T, S] float32."""
+        csi_tensor = np.load(str(file_path)).astype(np.float32)  # Raw: [Time, Tx, Rx, Subcarriers]
+
+        # 1. Handle variable time lengths via padding or truncation to fixed_length (3000)
+        current_length = csi_tensor.shape[0]
+        if current_length < self.fixed_length:
+            pad_size = self.fixed_length - current_length
+            csi_tensor = np.pad(
+                csi_tensor, ((0, pad_size), (0, 0), (0, 0), (0, 0)), mode="constant"
+            )
+        elif current_length > self.fixed_length:
+            csi_tensor = csi_tensor[: self.fixed_length, :, :, :]
+
+        # 2. Reshape from [Time, Tx, Rx, Subcarriers] to [Channels, Time, Subcarriers]
+        time_steps, tx, rx, subcarriers = csi_tensor.shape
+        channels = tx * rx
+        csi_tensor = csi_tensor.reshape(time_steps, channels, subcarriers)
+        csi_tensor = np.transpose(csi_tensor, (1, 0, 2))  # [Channels, Time, Subcarriers]
+
+        # Ensure channel count matches in_channels (3)
+        if csi_tensor.shape[0] > self.in_channels:
+            csi_tensor = csi_tensor[: self.in_channels, :, :]
+        elif csi_tensor.shape[0] < self.in_channels:
+            pad_ch = self.in_channels - csi_tensor.shape[0]
+            csi_tensor = np.pad(csi_tensor, ((0, pad_ch), (0, 0), (0, 0)), mode="constant")
+
+        # 3. Standardized zero-mean, unit variance normalization per sample
+        mean = np.mean(csi_tensor, axis=(1, 2), keepdims=True)
+        std = np.std(csi_tensor, axis=(1, 2), keepdims=True)
+        csi_tensor = (csi_tensor - mean) / (std + 1e-5)
+        return csi_tensor
+
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
         row = self.annotations.iloc[idx]
         sample_name = str(row["label"])
@@ -170,50 +310,44 @@ class MultiUserCSIDatasetWithPreprocessing(Dataset):
         # Target slots: [6]
         target_slots = extract_target_slots(row, num_slots=self.num_slots)
 
-        file_path = self.data_dir / f"{sample_name}.npy"
-        if file_path.exists():
-            csi_tensor = np.load(str(file_path)).astype(np.float32)  # Raw: [Time, Tx, Rx, Subcarriers]
+        cache_key = f"{sample_name}_{self.in_channels}_{self.fixed_length}_{self.subcarriers}"
+        csi_tensor: Optional[np.ndarray] = None
 
-            # 1. Handle variable time lengths via padding or truncation to fixed_length (3000)
-            current_length = csi_tensor.shape[0]
-            if current_length < self.fixed_length:
-                pad_size = self.fixed_length - current_length
-                csi_tensor = np.pad(
-                    csi_tensor, ((0, pad_size), (0, 0), (0, 0), (0, 0)), mode="constant"
-                )
-            elif current_length > self.fixed_length:
-                csi_tensor = csi_tensor[: self.fixed_length, :, :, :]
+        if self.use_cache and cache_key in self._ram_cache:
+            csi_tensor = self._ram_cache[cache_key].astype(np.float32)
+        elif self.use_cache and self.disk_cache_dir is not None:
+            cache_file = self.disk_cache_dir / f"{cache_key}.npy"
+            if cache_file.exists():
+                cached_f16 = np.load(str(cache_file))
+                self._store_ram_cache(cache_key, cached_f16)
+                csi_tensor = cached_f16.astype(np.float32)
 
-            # 2. Reshape from [Time, Tx, Rx, Subcarriers] to [Channels, Time, Subcarriers]
-            time_steps, tx, rx, subcarriers = csi_tensor.shape
-            channels = tx * rx
-            csi_tensor = csi_tensor.reshape(time_steps, channels, subcarriers)
-            csi_tensor = np.transpose(csi_tensor, (1, 0, 2))  # [Channels, Time, Subcarriers]
-
-            # Ensure channel count matches in_channels (3)
-            if csi_tensor.shape[0] > self.in_channels:
-                csi_tensor = csi_tensor[: self.in_channels, :, :]
-            elif csi_tensor.shape[0] < self.in_channels:
-                pad_ch = self.in_channels - csi_tensor.shape[0]
-                csi_tensor = np.pad(csi_tensor, ((0, pad_ch), (0, 0), (0, 0)), mode="constant")
-
-            # 3. Standardized zero-mean, unit variance normalization per sample
-            mean = np.mean(csi_tensor, axis=(1, 2), keepdims=True)
-            std = np.std(csi_tensor, axis=(1, 2), keepdims=True)
-            csi_tensor = (csi_tensor - mean) / (std + 1e-5)
-        else:
-            if self.strict:
-                raise FileNotFoundError(
-                    f"Sample '{sample_name}.npy' not found in {self.data_dir}. "
-                    f"Real data required under strict=True. Please download via 'python -m src.utils.download_data'."
-                )
-            # Synthetic fallback when .npy files are not yet on disk
-            csi_tensor = np.random.randn(
-                self.in_channels, self.fixed_length, self.subcarriers
-            ).astype(np.float32)
+        if csi_tensor is None:
+            file_path = self.data_dir / f"{sample_name}.npy"
+            if file_path.exists():
+                csi_tensor = self._preprocess_csi_file(file_path)
+                if self.use_cache:
+                    arr_f16 = np.ascontiguousarray(csi_tensor, dtype=np.float16)
+                    if self.disk_cache_dir is not None:
+                        cache_file = self.disk_cache_dir / f"{cache_key}.npy"
+                        if not cache_file.exists():
+                            tmp_file = self.disk_cache_dir / f"{cache_key}.{os.getpid()}.tmp.npy"
+                            np.save(str(tmp_file), arr_f16)
+                            os.replace(str(tmp_file), str(cache_file))
+                    self._store_ram_cache(cache_key, arr_f16)
+            else:
+                if self.strict:
+                    raise FileNotFoundError(
+                        f"Sample '{sample_name}.npy' not found in {self.data_dir}. "
+                        f"Real data required under strict=True. Please download via 'python -m src.utils.download_data'."
+                    )
+                # Synthetic fallback when .npy files are not yet on disk
+                csi_tensor = np.random.randn(
+                    self.in_channels, self.fixed_length, self.subcarriers
+                ).astype(np.float32)
 
         if self.transform:
             csi_tensor = self.transform(csi_tensor)
 
-        x = torch.tensor(csi_tensor, dtype=torch.float32)
+        x = torch.from_numpy(np.ascontiguousarray(csi_tensor, dtype=np.float32))
         return x, target_slots

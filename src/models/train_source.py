@@ -38,6 +38,7 @@ from pathlib import Path
 import time
 from typing import Dict, Optional, Tuple
 
+import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -47,9 +48,14 @@ from torch.utils.data import DataLoader, Dataset
 
 import yaml
 
-from src.dataset import MultiUserCSIDatasetWithPreprocessing
+from src.dataset import (
+    MultiUserCSIDatasetWithPreprocessing,
+    filter_mapped_activities,
+    split_by_session,
+)
+from src.evaluation.metrics import evaluate_predictions
 from src.models.har_model import HARModel
-from src.models.losses import SourceTrainingLoss
+from src.models.losses import MatchedCrossEntropyLoss, SourceTrainingLoss
 from src.utils.augmentation import CSIAugmentor
 
 # Configure logging
@@ -236,12 +242,76 @@ def train_one_epoch(
     return avg_metrics
 
 
+def validate_one_epoch(
+    model: HARModel,
+    dataloader: DataLoader,
+    loss_fn: SourceTrainingLoss,
+    device: torch.device,
+    limit_batches: Optional[int] = None,
+) -> Dict[str, float]:
+    """
+    Evaluate model on the validation split.
+
+    Returns:
+        Dict with matched_ce, slot_wise_accuracy, active_slot_accuracy, and occupancy_mae.
+    """
+    model.eval()
+    ce_criterion = loss_fn.matched_ce if hasattr(loss_fn, "matched_ce") else MatchedCrossEntropyLoss()
+
+    running_ce = 0.0
+    total_samples = 0
+    all_logits = []
+    all_targets = []
+
+    with torch.no_grad():
+        for batch_idx, (x, target_slots) in enumerate(dataloader):
+            x = x.to(device)
+            target_slots = target_slots.to(device)
+
+            logits, _ = model(x)
+            ce_loss = ce_criterion(logits, target_slots)
+
+            batch_size = x.size(0)
+            running_ce += ce_loss.item() * batch_size
+            total_samples += batch_size
+
+            all_logits.append(logits.detach().cpu())
+            all_targets.append(target_slots.detach().cpu())
+
+            if limit_batches is not None and (batch_idx + 1) >= limit_batches:
+                break
+
+    if total_samples == 0:
+        return {
+            "matched_ce": float("inf"),
+            "slot_wise_accuracy": 0.0,
+            "active_slot_accuracy": 0.0,
+            "occupancy_mae": 0.0,
+        }
+
+    logits_cat = torch.cat(all_logits, dim=0)
+    targets_cat = torch.cat(all_targets, dim=0)
+    eval_metrics = evaluate_predictions(
+        logits_cat,
+        targets_cat,
+        num_classes=logits_cat.shape[-1],
+    )
+
+    return {
+        "matched_ce": running_ce / total_samples,
+        "slot_wise_accuracy": eval_metrics["slot_wise_accuracy"],
+        "active_slot_accuracy": eval_metrics["active_slot_accuracy"],
+        "occupancy_mae": eval_metrics["occupancy_mae"],
+    }
+
+
 def train_source(
     config: Dict,
     epochs_override: Optional[int] = None,
     batch_size_override: Optional[int] = None,
     limit_batches: Optional[int] = None,
     log_interval: int = 5,
+    resume: bool = False,
 ) -> HARModel:
     """
     Full source domain pre-training pipeline.
@@ -252,6 +322,7 @@ def train_source(
         batch_size_override: Optional CLI override for batch size.
         limit_batches: Optional limit on batches per epoch (for quick testing).
         log_interval: Batch logging interval (always logs batch 1).
+        resume: If True, resume from checkpoints/source_resume.pt when available.
 
     Returns:
         Trained HARModel instance.
@@ -286,18 +357,39 @@ def train_source(
     model = HARModel.from_config(config).to(device)
     logger.info(f"Model created. Parameters: {sum(p.numel() for p in model.parameters()):,}")
 
-    # --- Build dataset and dataloader ---
+    # --- Build datasets (session-grouped train/val split) and dataloaders ---
     data_cfg = config.get("data", {})
     model_cfg = config.get("model", {})
     source_split_csv = source_cfg.get("source_split_csv", "splits/source_split.csv")
+    val_ratio = float(source_cfg.get("val_ratio", 0.15))
 
     if os.path.isfile(source_split_csv):
         logger.info(f"Loading source dataset from {source_split_csv}")
+        raw_df = pd.read_csv(source_split_csv)
+        filtered_df = filter_mapped_activities(raw_df)
+        logger.info(
+            f"Activity filtering: raw_rows={len(raw_df)}, "
+            f"filtered_out={len(raw_df) - len(filtered_df)}, "
+            f"valid_rows={len(filtered_df)}"
+        )
+
+        train_df, val_df = split_by_session(filtered_df, val_ratio=val_ratio, seed=seed)
+        train_sessions = set(train_df["label"].astype(str).str.split("_").str[1])
+        val_sessions = set(val_df["label"].astype(str).str.split("_").str[1])
+        session_overlap = train_sessions & val_sessions
+        assert len(session_overlap) == 0, f"Session leakage detected: {session_overlap}"
+        logger.info(
+            f"Session-grouped split (val_ratio={val_ratio}): "
+            f"train={len(train_df)} rows ({len(train_sessions)} sessions), "
+            f"val={len(val_df)} rows ({len(val_sessions)} sessions), "
+            f"session_overlap={len(session_overlap)}"
+        )
+
         raw_dir = data_cfg.get("raw_data_dir", "data/raw/WiMANS")
         proc_dir = data_cfg.get("processed_dir", "data/processed/WiMANS")
         chosen_dir = proc_dir if (Path(proc_dir).exists() and len(list(Path(proc_dir).glob("*.npy"))) > 0) else raw_dir
 
-        dataset = MultiUserCSIDatasetWithPreprocessing(
+        common_ds_kwargs = dict(
             annotation_file=source_split_csv,
             data_dir=chosen_dir,
             fixed_length=data_cfg.get("window_size_T", 3000),
@@ -307,9 +399,19 @@ def train_source(
             auto_download=False,
             strict=False,
         )
+        train_ds = MultiUserCSIDatasetWithPreprocessing(annotations_df=train_df, **common_ds_kwargs)
+        val_ds = MultiUserCSIDatasetWithPreprocessing(annotations_df=val_df, **common_ds_kwargs)
     else:
         logger.info("Using synthetic fallback SourceTrainingDataset")
-        dataset = SourceTrainingDataset(
+        train_ds = SourceTrainingDataset(
+            channels=data_cfg.get("channels_C", 3),
+            time_steps=data_cfg.get("window_size_T", 3000),
+            subcarriers=data_cfg.get("subcarriers_S", 30),
+            num_slots=model_cfg.get("max_users_M", 6),
+            total_classes=model_cfg.get("total_classes", 7),
+        )
+        val_ds = SourceTrainingDataset(
+            num_samples=64,
             channels=data_cfg.get("channels_C", 3),
             time_steps=data_cfg.get("window_size_T", 3000),
             subcarriers=data_cfg.get("subcarriers_S", 30),
@@ -317,13 +419,25 @@ def train_source(
             total_classes=model_cfg.get("total_classes", 7),
         )
 
-    dataloader = DataLoader(
-        dataset,
+    num_workers = int(system_cfg.get("num_workers", 0))
+    pin_memory = system_cfg.get("pin_memory", True) if torch.cuda.is_available() else False
+    train_loader = DataLoader(
+        train_ds,
         batch_size=batch_size,
         shuffle=True,
-        num_workers=system_cfg.get("num_workers", 0),
-        pin_memory=system_cfg.get("pin_memory", True) if torch.cuda.is_available() else False,
-        drop_last=True,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        drop_last=len(train_ds) >= batch_size,
+        persistent_workers=(num_workers > 0),
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        drop_last=False,
+        persistent_workers=(num_workers > 0),
     )
 
     # --- Build loss function ---
@@ -361,10 +475,29 @@ def train_source(
 
     # --- Ensure checkpoint directory exists ---
     checkpoint_path = source_cfg.get("checkpoint_path", "checkpoints/source_model.pt")
-    os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
+    resume_path = source_cfg.get(
+        "resume_checkpoint_path",
+        str(Path(checkpoint_path).with_name("source_resume.pt")),
+    )
+    os.makedirs(os.path.dirname(checkpoint_path) or ".", exist_ok=True)
+    os.makedirs(os.path.dirname(resume_path) or ".", exist_ok=True)
+
+    # --- Optional resume from checkpoints/source_resume.pt ---
+    start_epoch = 1
+    best_val_ce = float("inf")
+    if resume and os.path.isfile(resume_path):
+        resume_ckpt = model.load_checkpoint(resume_path, load_optimizer=optimizer)
+        if "scheduler" in resume_ckpt:
+            scheduler.load_state_dict(resume_ckpt["scheduler"])
+        best_val_ce = float(resume_ckpt.get("best_val_ce", float("inf")))
+        start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
+        logger.info(
+            f"Resumed training from {resume_path} at epoch {start_epoch} "
+            f"(best_val_ce={best_val_ce:.4f})"
+        )
 
     # --- Training loop ---
-    logger.info(f"Starting source training for {epochs} epochs")
+    logger.info(f"Starting source training for epochs {start_epoch}..{epochs}")
     logger.info(f"  lambda_rot_source = {lambda_rot_source}")
     logger.info(f"  batch_size = {batch_size}")
     logger.info(f"  learning_rate (backbone)  = {backbone_lr}")
@@ -373,14 +506,12 @@ def train_source(
     if limit_batches is not None:
         logger.info(f"  limit_batches = {limit_batches} batches/epoch")
 
-    best_loss = float("inf")
-
-    for epoch in range(1, epochs + 1):
+    for epoch in range(start_epoch, epochs + 1):
         start_time = time.time()
 
-        metrics = train_one_epoch(
+        train_metrics = train_one_epoch(
             model=model,
-            dataloader=dataloader,
+            dataloader=train_loader,
             loss_fn=loss_fn,
             optimizer=optimizer,
             augmentor=augmentor,
@@ -390,37 +521,62 @@ def train_source(
             log_interval=log_interval,
         )
 
+        val_metrics = validate_one_epoch(
+            model=model,
+            dataloader=val_loader,
+            loss_fn=loss_fn,
+            device=device,
+            limit_batches=limit_batches,
+        )
+
         scheduler.step()
         elapsed = time.time() - start_time
 
         logger.info(
             f"Epoch {epoch}/{epochs} | "
-            f"Loss: {metrics['total']:.4f} "
-            f"(CE: {metrics['matched_ce']:.4f}, Rot: {metrics['rotation']:.4f}) | "
+            f"Train Total: {train_metrics['total']:.4f} "
+            f"(CE: {train_metrics['matched_ce']:.4f}, Rot: {train_metrics['rotation']:.4f}) | "
+            f"Val CE: {val_metrics['matched_ce']:.4f}, "
+            f"SlotAcc: {val_metrics['slot_wise_accuracy']:.4f}, "
+            f"ActiveAcc: {val_metrics['active_slot_accuracy']:.4f}, "
+            f"OccMAE: {val_metrics['occupancy_mae']:.4f} | "
             f"LR: {scheduler.get_last_lr()[0]:.6f} | "
             f"Time: {elapsed:.1f}s"
         )
 
-        # --- Save best checkpoint ---
-        if metrics["total"] < best_loss:
-            best_loss = metrics["total"]
+        # --- Save best model checkpoint ONLY when validation matched_ce improves ---
+        if val_metrics["matched_ce"] < best_val_ce:
+            best_val_ce = val_metrics["matched_ce"]
             model.save_checkpoint(
                 path=checkpoint_path,
                 epoch=epoch,
                 optimizer=optimizer,
                 config=config,
             )
-            logger.info(f"  -> Saved best checkpoint (loss={best_loss:.4f})")
+            ckpt_mb = Path(checkpoint_path).stat().st_size / (1024 * 1024)
+            logger.info(
+                f"  -> Saved best checkpoint to {checkpoint_path} "
+                f"(val_matched_ce={best_val_ce:.4f}, size={ckpt_mb:.2f} MB)"
+            )
 
-    # --- Save final checkpoint ---
-    final_path = checkpoint_path.replace(".pt", "_final.pt")
-    model.save_checkpoint(
-        path=final_path,
-        epoch=epochs,
-        optimizer=optimizer,
-        config=config,
-    )
-    logger.info(f"Training complete. Final checkpoint saved to {final_path}")
+        # --- Save resumable checkpoint every epoch ---
+        resume_state = {
+            "backbone": model.backbone.state_dict(),
+            "classifier": model.classifier.state_dict(),
+            "rotation_head": model.rotation_head.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "epoch": epoch,
+            "best_val_ce": best_val_ce,
+            "config": config,
+            "train_metrics": train_metrics,
+            "val_metrics": val_metrics,
+        }
+        tmp_resume_path = f"{resume_path}.tmp"
+        torch.save(resume_state, tmp_resume_path)
+        os.replace(tmp_resume_path, resume_path)
+        resume_mb = Path(resume_path).stat().st_size / (1024 * 1024)
+        logger.info(f"  -> Saved resume checkpoint to {resume_path} (size={resume_mb:.2f} MB)")
 
     return model
 
@@ -463,6 +619,11 @@ def main():
         default=5,
         help="Batch logging frequency (default: 5, always logs batch 1)",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume training from checkpoints/source_resume.pt if available",
+    )
     args = parser.parse_args()
 
     # Load config
@@ -476,6 +637,7 @@ def main():
         batch_size_override=args.batch_size,
         limit_batches=args.limit_batches,
         log_interval=args.log_interval,
+        resume=args.resume,
     )
 
 
