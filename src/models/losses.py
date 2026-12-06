@@ -62,30 +62,22 @@ class MatchedCrossEntropyLoss(nn.Module):
         if assignments is None:
             assignments = self.matcher.match(logits, target_slots)
 
-        # Reorder predictions per assignment and compute CE
-        total_loss = torch.tensor(0.0, device=logits.device, dtype=logits.dtype)
+        # Vectorized gather of matched predicted logits [B, M, K+1] and target classes [B, M]
+        row_indices = torch.from_numpy(np.stack([r for r, _ in assignments])).to(
+            device=logits.device, dtype=torch.long
+        )
+        col_indices = torch.from_numpy(np.stack([c for _, c in assignments])).to(
+            device=logits.device, dtype=torch.long
+        )
+        batch_idx = torch.arange(B, device=logits.device)[:, None]
 
-        for b in range(B):
-            row_ind, col_ind = assignments[b]
+        matched_logits = logits[batch_idx, row_indices]                 # [B, M, K+1]
+        matched_targets = target_slots[batch_idx, col_indices].long()   # [B, M]
 
-            for k in range(len(row_ind)):
-                pred_slot = row_ind[k]   # predicted slot index
-                gt_slot = col_ind[k]     # matched ground-truth slot index
-
-                # Cross-entropy for this matched pair
-                pred_logit = logits[b, pred_slot, :]       # [K+1]
-                gt_class = target_slots[b, gt_slot]        # scalar
-
-                loss_k = F.cross_entropy(
-                    pred_logit.unsqueeze(0),                # [1, K+1]
-                    gt_class.unsqueeze(0).long(),           # [1]
-                )
-                total_loss = total_loss + loss_k
-
-        # Average over all matched pairs
-        total_loss = total_loss / (B * M)
-
-        return total_loss
+        return F.cross_entropy(
+            matched_logits.reshape(B * M, num_classes),
+            matched_targets.reshape(B * M),
+        )
 
 
 class SourceTrainingLoss(nn.Module):

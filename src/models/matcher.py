@@ -48,24 +48,19 @@ class HungarianMatcher:
         Returns:
             cost_matrices: numpy array [B, M, M] of assignment costs
         """
-        B, M, num_classes = logits.shape
+        B, M, _ = logits.shape
+        device = logits.device
 
-        # Compute log-softmax over classes (last dim)
-        log_probs = F.log_softmax(logits, dim=-1)  # [B, M, K+1]
+        # Compute log-softmax in float32 for numerical stability under AMP
+        log_probs = F.log_softmax(logits.detach().float(), dim=-1)  # [B, M, K+1]
 
-        # Build cost matrix: cost[b, i, j] = -log_prob[b, i, target[b, j]]
-        cost_matrices = np.zeros((B, M, M), dtype=np.float64)
+        # Vectorized cost matrix: cost[b, i, j] = -log_probs[b, i, target_slots[b, j]]
+        batch_idx = torch.arange(B, device=device)[:, None, None]
+        slot_idx = torch.arange(M, device=device)[None, :, None]
+        target_idx = target_slots.to(device=device, dtype=torch.long)[:, None, :]
+        cost_tensor = -log_probs[batch_idx, slot_idx, target_idx]  # [B, M, M]
 
-        log_probs_np = log_probs.detach().cpu().numpy()
-        target_np = target_slots.detach().cpu().numpy().astype(int)
-
-        for b in range(B):
-            for i in range(M):
-                for j in range(M):
-                    target_class = target_np[b, j]
-                    cost_matrices[b, i, j] = -log_probs_np[b, i, target_class]
-
-        return cost_matrices
+        return cost_tensor.cpu().to(torch.float64).numpy()
 
     @staticmethod
     @torch.no_grad()

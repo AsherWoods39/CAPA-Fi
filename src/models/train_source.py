@@ -165,6 +165,7 @@ def train_one_epoch(
     epoch: int,
     limit_batches: Optional[int] = None,
     log_interval: int = 5,
+    scaler: Optional[torch.amp.GradScaler] = None,
 ) -> Dict[str, float]:
     """
     Train for one epoch.
@@ -173,6 +174,9 @@ def train_one_epoch(
         Dict with average loss values for the epoch.
     """
     model.train()
+    use_amp = device.type == "cuda"
+    if scaler is None:
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     running_total = 0.0
     running_ce = 0.0
@@ -195,24 +199,20 @@ def train_one_epoch(
         # x_combined: [2B, C, T, S], rot_labels: [2B]
         x_combined, rot_labels, B = create_rotation_pair(x_aug)
 
-        # --- Forward pass through backbone (shared weights for both) ---
-        # Process combined batch to get z for both original and rotated
-        logits_combined, z_combined = model(x_combined)  # [2B, M, K+1], [2B, D]
-
-        # Split: use only original samples for classification
-        logits = logits_combined[:B]       # [B, M, K+1]
-
-        # Rotation head on combined z
-        rot_logits = model.forward_rotation(z_combined)  # [2B, 2]
-
-        # --- Compute combined loss ---
-        losses = loss_fn(logits, target_slots, rot_logits, rot_labels)
-
-        # --- Backprop + gradient clip ---
+        # --- Forward pass + loss under CUDA AMP (no-op on CPU) ---
         optimizer.zero_grad()
-        losses["total"].backward()
+        with torch.amp.autocast("cuda", enabled=use_amp):
+            logits_combined, z_combined = model(x_combined)  # [2B, M, K+1], [2B, D]
+            logits = logits_combined[:B]                     # [B, M, K+1]
+            rot_logits = model.forward_rotation(z_combined)  # [2B, 2]
+            losses = loss_fn(logits, target_slots, rot_logits, rot_labels)
+
+        # --- Scaled backprop + gradient clip ---
+        scaler.scale(losses["total"]).backward()
+        scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
 
         # --- Accumulate metrics ---
         running_total += losses["total"].item()
@@ -256,6 +256,7 @@ def validate_one_epoch(
         Dict with matched_ce, slot_wise_accuracy, active_slot_accuracy, and occupancy_mae.
     """
     model.eval()
+    use_amp = device.type == "cuda"
     ce_criterion = loss_fn.matched_ce if hasattr(loss_fn, "matched_ce") else MatchedCrossEntropyLoss()
 
     running_ce = 0.0
@@ -263,7 +264,7 @@ def validate_one_epoch(
     all_logits = []
     all_targets = []
 
-    with torch.no_grad():
+    with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
         for batch_idx, (x, target_slots) in enumerate(dataloader):
             x = x.to(device)
             target_slots = target_slots.to(device)
@@ -275,7 +276,7 @@ def validate_one_epoch(
             running_ce += ce_loss.item() * batch_size
             total_samples += batch_size
 
-            all_logits.append(logits.detach().cpu())
+            all_logits.append(logits.detach().float().cpu())
             all_targets.append(target_slots.detach().cpu())
 
             if limit_batches is not None and (batch_idx + 1) >= limit_batches:
@@ -419,7 +420,12 @@ def train_source(
             total_classes=model_cfg.get("total_classes", 7),
         )
 
-    num_workers = int(system_cfg.get("num_workers", 0))
+    default_workers = min(2, os.cpu_count() or 0) if torch.cuda.is_available() else 0
+    num_workers = (
+        int(system_cfg["num_workers"])
+        if system_cfg.get("num_workers") is not None
+        else default_workers
+    )
     pin_memory = system_cfg.get("pin_memory", True) if torch.cuda.is_available() else False
     train_loader = DataLoader(
         train_ds,
@@ -467,8 +473,10 @@ def train_source(
         ]
     )
 
-    # --- Build scheduler ---
+    # --- Build scheduler & AMP GradScaler ---
     scheduler = CosineAnnealingLR(optimizer, T_max=epochs)
+    use_amp = device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     # --- Build augmentor ---
     augmentor = CSIAugmentor()
@@ -489,6 +497,8 @@ def train_source(
         resume_ckpt = model.load_checkpoint(resume_path, load_optimizer=optimizer)
         if "scheduler" in resume_ckpt:
             scheduler.load_state_dict(resume_ckpt["scheduler"])
+        if use_amp and "scaler" in resume_ckpt:
+            scaler.load_state_dict(resume_ckpt["scaler"])
         best_val_ce = float(resume_ckpt.get("best_val_ce", float("inf")))
         start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
         logger.info(
@@ -499,7 +509,7 @@ def train_source(
     # --- Training loop ---
     logger.info(f"Starting source training for epochs {start_epoch}..{epochs}")
     logger.info(f"  lambda_rot_source = {lambda_rot_source}")
-    logger.info(f"  batch_size = {batch_size}")
+    logger.info(f"  batch_size = {batch_size}, num_workers = {num_workers}, amp = {use_amp}")
     logger.info(f"  learning_rate (backbone)  = {backbone_lr}")
     logger.info(f"  learning_rate (rot_head)  = {rot_lr}  (10x backbone)")
     logger.info(f"  rotation_axis = subcarrier-only (dims=[-1])  [BiLSTM-safe]")
@@ -519,6 +529,7 @@ def train_source(
             epoch=epoch,
             limit_batches=limit_batches,
             log_interval=log_interval,
+            scaler=scaler,
         )
 
         val_metrics = validate_one_epoch(
@@ -544,13 +555,13 @@ def train_source(
             f"Time: {elapsed:.1f}s"
         )
 
-        # --- Save best model checkpoint ONLY when validation matched_ce improves ---
+        # --- Save lightweight best model checkpoint (weights only, no optimizer bloat) ---
         if val_metrics["matched_ce"] < best_val_ce:
             best_val_ce = val_metrics["matched_ce"]
             model.save_checkpoint(
                 path=checkpoint_path,
                 epoch=epoch,
-                optimizer=optimizer,
+                optimizer=None,
                 config=config,
             )
             ckpt_mb = Path(checkpoint_path).stat().st_size / (1024 * 1024)
@@ -566,6 +577,7 @@ def train_source(
             "rotation_head": model.rotation_head.state_dict(),
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
+            "scaler": scaler.state_dict(),
             "epoch": epoch,
             "best_val_ce": best_val_ce,
             "config": config,
