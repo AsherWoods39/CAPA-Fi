@@ -10,10 +10,12 @@ Executes:
 6. Persistence of adapted checkpoint (checkpoints/adapted_model.pt) and telemetry (results/adaptation_history.json)
 """
 
+import argparse
 import os
 import sys
 from pathlib import Path
 import json
+import pandas as pd
 import yaml
 import torch
 from torch.utils.data import DataLoader, TensorDataset
@@ -25,6 +27,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.adaptation.trainer import TargetAdaptationTrainer, CAPAFiAdaptationEngine
 from src.adaptation.mock_inputs import MockHARModel
+from src.dataset import (
+    MultiUserCSIDatasetWithPreprocessing,
+    filter_mapped_activities,
+    split_by_session,
+)
+from src.models.har_model import HARModel
 
 
 def load_full_config(config_path: Path) -> dict:
@@ -49,18 +57,26 @@ def load_full_config(config_path: Path) -> dict:
     merged["seed"] = system_cfg.get("seed", 42)
     merged["num_classes"] = model_cfg.get("num_activity_classes_K", 6)
     merged["total_classes"] = model_cfg.get("total_classes", 7)
-    merged["num_slots"] = model_cfg.get("max_users_M", 2)
+    merged["num_slots"] = model_cfg.get("max_users_M", 6)
     merged["latent_dim"] = model_cfg.get("latent_dim_D", 256)
     merged["channels"] = data_cfg.get("channels_C", 3)
-    merged["time_steps"] = data_cfg.get("window_size_T", 500)
+    merged["time_steps"] = data_cfg.get("window_size_T", 3000)
     merged["subcarriers"] = data_cfg.get("subcarriers_S", 30)
+    default_workers = min(2, os.cpu_count() or 0) if torch.cuda.is_available() else 0
+    merged["num_workers"] = (
+        int(system_cfg["num_workers"])
+        if system_cfg.get("num_workers") is not None
+        else default_workers
+    )
+    merged["raw_config"] = cfg
     
     return merged
 
 
 def get_target_dataloader(config: dict) -> DataLoader:
     """
-    Attempts to instantiate real target dataset from splits/target_split.csv,
+    Loads the 70% session-grouped target_adapt split from splits/target_split.csv
+    (filtering out unmapped activities and holding out 30% target_test sessions),
     falling back to synthetic streaming dataset if raw .npy files are not yet present.
     """
     splits_csv = PROJECT_ROOT / "splits" / "target_split.csv"
@@ -71,22 +87,43 @@ def get_target_dataloader(config: dict) -> DataLoader:
     npy_files = list(chosen_dir.glob("*.npy")) if chosen_dir.exists() else []
     if splits_csv.exists() and len(npy_files) > 0:
         try:
-            from src.dataset import MultiUserCSIDatasetWithPreprocessing
+            raw_df = pd.read_csv(splits_csv)
+            filtered_df = filter_mapped_activities(raw_df)
+            adapt_df, test_df = split_by_session(
+                filtered_df, val_ratio=0.30, seed=int(config.get("seed", 42))
+            )
+            adapt_sessions = set(adapt_df["label"].astype(str).str.split("_").str[1])
+            test_sessions = set(test_df["label"].astype(str).str.split("_").str[1])
+            overlap = adapt_sessions & test_sessions
+            assert len(overlap) == 0, f"Session leakage detected between target_adapt and target_test: {overlap}"
+            print(
+                f"[Data Engine] target_split filtered={len(filtered_df)}/{len(raw_df)} | "
+                f"target_adapt={len(adapt_df)} rows ({len(adapt_sessions)} sessions) | "
+                f"target_test held out={len(test_df)} rows ({len(test_sessions)} sessions) | "
+                f"session_overlap={len(overlap)}"
+            )
+
             ds = MultiUserCSIDatasetWithPreprocessing(
                 annotation_file=str(splits_csv),
+                annotations_df=adapt_df,
                 data_dir=str(chosen_dir),
                 fixed_length=config["time_steps"],
+                num_slots=config["num_slots"],
+                in_channels=config["channels"],
+                subcarriers=config["subcarriers"],
                 auto_download=False,
                 strict=True,
             )
+            num_workers = int(config.get("num_workers", 0))
             loader = DataLoader(
                 ds,
                 batch_size=config.get("batch_size", 32),
                 shuffle=True,
-                num_workers=0,
-                pin_memory=False,
+                num_workers=num_workers,
+                pin_memory=torch.cuda.is_available(),
+                persistent_workers=(num_workers > 0),
             )
-            print(f"[Data Engine] Loaded real target dataset from {splits_csv} ({len(ds)} samples, {len(npy_files)} .npy files in {chosen_dir})")
+            print(f"[Data Engine] Loaded real target_adapt DataLoader ({len(ds)} samples, {len(npy_files)} .npy files in {chosen_dir})")
             return loader
         except Exception as e:
             print(f"[Data Engine] Real dataset fallback triggered ({e}). Using synthetic target CSI streaming.")
@@ -111,49 +148,66 @@ def get_target_dataloader(config: dict) -> DataLoader:
     return loader
 
 
-def load_or_create_model(config: dict) -> torch.nn.Module:
+def load_or_create_model(config: dict, source_checkpoint: str = None) -> torch.nn.Module:
     """
-    Loads Member 2's source model from checkpoints/source_model.pt if available,
-    or falls back to MockHARModel matching the exact architectural contract.
+    Loads Member 2's source HARModel from checkpoints/source_model.pt if available,
+    falling back to initialized HARModel (or MockHARModel if needed).
     """
-    checkpoint_path = PROJECT_ROOT / "checkpoints" / "source_model.pt"
-    
-    model = MockHARModel(
-        channels=config["channels"],
-        latent_dim=config["latent_dim"],
-        slots=config["num_slots"],
-        total_classes=config["total_classes"]
-    )
+    checkpoint_path = Path(source_checkpoint) if source_checkpoint else (PROJECT_ROOT / "checkpoints" / "source_model.pt")
+    raw_cfg = config.get("raw_config")
+    if raw_cfg is not None:
+        model = HARModel.from_config(raw_cfg)
+    else:
+        model = HARModel(
+            in_channels=config["channels"],
+            latent_dim=config["latent_dim"],
+            num_slots=config["num_slots"],
+            total_classes=config["total_classes"],
+        )
     
     if checkpoint_path.exists():
         try:
-            state_dict = torch.load(str(checkpoint_path), map_location="cpu")
-            model.load_state_dict(state_dict, strict=False)
-            print(f"[Model Engine] Ingested source model checkpoint from {checkpoint_path}")
+            ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
+            if isinstance(ckpt, dict) and "backbone" in ckpt and isinstance(ckpt["backbone"], dict):
+                model.load_checkpoint(str(checkpoint_path))
+            elif isinstance(ckpt, dict) and "state_dict" in ckpt:
+                model.load_state_dict(ckpt["state_dict"], strict=False)
+            else:
+                model.load_state_dict(ckpt, strict=False)
+            print(f"[Model Engine] Ingested source HARModel checkpoint from {checkpoint_path}")
         except Exception as e:
-            print(f"[Model Engine] Warning: Could not load {checkpoint_path} ({e}). Using initialized architecture.")
+            print(f"[Model Engine] Warning: Could not load {checkpoint_path} ({e}). Using initialized HARModel.")
     else:
-        print(f"[Model Engine] Note: checkpoints/source_model.pt not found (Member 2 stage). Using architectural contract mock.")
+        print(f"[Model Engine] Note: {checkpoint_path} not found. Using freshly initialized HARModel.")
         
     return model
 
 
 def main():
+    parser = argparse.ArgumentParser(description="CAPA-Fi Target Adaptation Engine")
+    parser.add_argument("--config", type=str, default=str(PROJECT_ROOT / "configs" / "default_config.yaml"))
+    parser.add_argument("--epochs", type=int, default=None, help="Override number of adaptation epochs")
+    parser.add_argument("--batch_size", type=int, default=None, help="Override adaptation batch size")
+    parser.add_argument("--limit_batches", type=int, default=None, help="Optional max batches per epoch")
+    parser.add_argument("--checkpoint", type=str, default=None, help="Optional source checkpoint path")
+    args = parser.parse_args()
+
     print("==================================================================")
     print("      CAPA-Fi: Category-Aware Partial Adaptation Engine           ")
     print("==================================================================")
     
     # 1. Load Configuration
-    config_file = PROJECT_ROOT / "configs" / "default_config.yaml"
-    cfg = load_full_config(config_file)
+    cfg = load_full_config(Path(args.config))
+    if args.batch_size is not None:
+        cfg["batch_size"] = args.batch_size
     print(f"[Config] Method: {cfg.get('method')} | Backbone LR: {cfg.get('learning_rate_backbone')}")
     print(f"[Config] Dynamic Category Filtering: {cfg.get('enable_category_filtering')} | Occupancy: {cfg.get('enable_occupancy_weighting')}")
     
-    # 2. Ingest Target DataLoader
+    # 2. Ingest Target DataLoader (70% target_adapt sessions only)
     target_loader = get_target_dataloader(cfg)
     
     # 3. Ingest Model
-    model = load_or_create_model(cfg)
+    model = load_or_create_model(cfg, source_checkpoint=args.checkpoint)
     
     # 4. Instantiate Adaptation Engine
     trainer = CAPAFiAdaptationEngine(model=model, config=cfg)
@@ -164,7 +218,7 @@ def main():
     }
     
     # 6. Execute Multi-Epoch Adaptation Loop
-    epochs = int(cfg.get("epochs", 5))  # Run 5 epochs for immediate execution test
+    epochs = int(args.epochs if args.epochs is not None else cfg.get("epochs", 5))
     save_ckpt = PROJECT_ROOT / "checkpoints" / "adapted_model.pt"
     results_json = PROJECT_ROOT / "results" / "adaptation_history.json"
     
@@ -173,7 +227,8 @@ def main():
         epochs=epochs,
         save_path=str(save_ckpt),
         results_path=str(results_json),
-        verbose=True
+        verbose=True,
+        limit_batches=args.limit_batches,
     )
     
     # 7. Verification Gate: Classifier Invariance Invariant

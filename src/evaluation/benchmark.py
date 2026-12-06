@@ -32,7 +32,13 @@ from sklearn.metrics import confusion_matrix
 from torch.utils.data import DataLoader
 
 from src.adaptation.trainer import TargetAdaptationTrainer
-from src.dataset import MultiUserCSIDatasetWithPreprocessing, ACTIVITY_TO_CLASS, CLASS_TO_ACTIVITY
+from src.dataset import (
+    MultiUserCSIDatasetWithPreprocessing,
+    ACTIVITY_TO_CLASS,
+    CLASS_TO_ACTIVITY,
+    filter_mapped_activities,
+    split_by_session,
+)
 from src.evaluation.metrics import evaluate_predictions, match_slots_hungarian
 from src.models.har_model import HARModel
 
@@ -1208,8 +1214,17 @@ def prepare_evaluation_data(
 
     if real_data_available:
         try:
+            raw_df = pd.read_csv(splits_csv)
+            filtered_df = filter_mapped_activities(raw_df)
+            _, test_df = split_by_session(filtered_df, val_ratio=0.30, seed=42)
+            test_sessions = test_df["label"].astype(str).str.split("_").str[1].nunique()
+            logger.info(
+                f"Held-out target_test split ({protocol}): {len(test_df)} rows across {test_sessions} sessions "
+                f"(filtered {len(raw_df) - len(filtered_df)} unmapped rows)"
+            )
             ds = MultiUserCSIDatasetWithPreprocessing(
                 annotation_file=str(splits_csv),
+                annotations_df=test_df,
                 data_dir=str(chosen_dir),
                 fixed_length=3000,
                 auto_download=False,

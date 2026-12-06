@@ -140,28 +140,31 @@ class CAPAFiLossEngine(nn.Module):
                 raise ValueError("confidence_weight must have shape [batch]")
         loss_ent = slot_entropy.mean()
 
-        # 2. Diversity Loss (Marginal Entropy across batch and slots)
-        # For partial-set adaptation, diversity is maximized specifically over the active categories
-        # with inverse-frequency class weighting to prevent high-frequency classes from dominating.
+        # 2. Diversity Loss (Marginal Entropy strictly over active activity classes 1..K)
+        # Class 0 (NO_PERSON) is excluded so diversity never steals probability mass from empty slots
+        # or hallucinates ghost users; inverse-frequency weights are clamped <= 2.0 for stability.
+        act_probs = probs[:, :, 1:]  # [B, M, K]
         if category_mask is not None:
-            active_mask = (category_mask > 0.05)
-            if active_mask.any():
-                avg_masked = masked_probs.mean(dim=(0, 1))
-                active_avg = avg_masked[active_mask]
+            act_mask = category_mask[1:] if category_mask.shape[-1] == probs.shape[-1] else category_mask
+            weighted_act = act_probs * act_mask.view(1, 1, -1)
+            act_marginal = weighted_act.mean(dim=(0, 1))  # [K]
+            active_idx = act_mask > 0.05
+            if active_idx.any():
+                active_avg = act_marginal[active_idx]
                 active_avg = active_avg / (active_avg.sum() + 1e-8)
 
-                # Inverse-frequency class weighting: w_k \propto 1 / (p_k + delta)
+                # Tightly clamped inverse-frequency weighting (max <= 2.0)
                 delta = 0.05
                 inv_freq = 1.0 / (active_avg.detach() + delta)
-                w_k = inv_freq / (inv_freq.mean() + 1e-8)
+                w_k = torch.clamp(inv_freq / (inv_freq.mean() + 1e-8), max=2.0)
 
                 loss_div = torch.sum(w_k * active_avg * torch.log(active_avg + 1e-8))
             else:
-                avg_probs = probs.mean(dim=(0, 1))
-                loss_div = torch.sum(avg_probs * torch.log(avg_probs + 1e-8))
+                loss_div = torch.tensor(0.0, device=logits.device, dtype=probs.dtype)
         else:
-            avg_probs = probs.mean(dim=(0, 1))  # [K+1]
-            loss_div = torch.sum(avg_probs * torch.log(avg_probs + 1e-8))  # Negative entropy
+            act_marginal = act_probs.mean(dim=(0, 1))  # [K]
+            active_avg = act_marginal / (act_marginal.sum() + 1e-8)
+            loss_div = torch.sum(active_avg * torch.log(active_avg + 1e-8))
 
         if occupancy_weight is not None:
             loss_div = occupancy_weight.mean() * loss_div
@@ -205,4 +208,4 @@ class CAPAFiLossEngine(nn.Module):
             "active_classes_count": active_cnt,
             "occupancy_factor": occ_fac,
         }
-
+

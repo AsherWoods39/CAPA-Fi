@@ -13,22 +13,31 @@ def compute_probs(logits: torch.Tensor) -> torch.Tensor:
 def compute_sample_confidence(probs: torch.Tensor, tau_conf: float = 0.65) -> torch.Tensor:
     """
     probs: (B, M, K+1)
-    returns: w_i of shape (B,) — confidence score per sample, in [0, 1]
-    
-    Formula: w_{i,m} = 1 - H(p_{i,m}) / log(K+1)
-             w_i = mean over slots m
+    returns: w_i of shape (B,) — active-slot-aligned confidence score per sample, in [0, 1]
+
+    Measures normalized certainty over active activity classes (1..K) weighted by each
+    slot's occupancy probability p_act = 1 - p(NO_PERSON), so multi-user samples are
+    not penalized relative to empty-room samples.
     """
-    K_plus_1 = probs.shape[-1]
-    # Per-slot entropy: (B, M)
-    # H(p_i,m) = − ∑ (k=0 -> k=K) (p_i,m,k.log(p_i,m,k))
-    entropy = -(probs * torch.log(probs)).sum(dim=-1)
-    # Normalize to [0, 1]: high w = low entropy = confident
-    # w_i,m = 1.0 - H(p_i,m) / log(K+1)
-    w_slot = 1.0 - entropy / torch.log(torch.tensor(float(K_plus_1), device=probs.device, dtype=probs.dtype))
-    w_slot = torch.clamp(w_slot, min=0.0, max=1.0)
-    # Average across slots: (B,)
-    # w_i = (1/M).∑ (m=1 -> m=M) ​(w_i,m)
-    w_i = w_slot.mean(dim=-1)
+    num_classes = probs.shape[-1]
+    if num_classes <= 1:
+        return torch.ones(probs.shape[0], device=probs.device, dtype=probs.dtype)
+
+    act_probs = probs[:, :, 1:]  # (B, M, K)
+    p_act = act_probs.sum(dim=-1)  # (B, M)
+
+    # Conditional activity distribution per slot over active classes 1..K
+    act_cond = act_probs / (p_act.unsqueeze(-1) + 1e-8)
+    act_cond = torch.clamp(act_cond, min=1e-7, max=1.0)
+
+    K = act_probs.shape[-1]
+    log_K = torch.log(torch.tensor(float(max(K, 2)), device=probs.device, dtype=probs.dtype))
+    act_entropy = -(act_cond * torch.log(act_cond)).sum(dim=-1)
+    c_act = torch.clamp(1.0 - act_entropy / log_K, min=0.0, max=1.0)  # (B, M)
+
+    # Occupancy-weighted certainty across slots so empty slots neither dominate nor penalize
+    w_i = (p_act * c_act).sum(dim=-1) / (p_act.sum(dim=-1) + 1e-8)
+    w_i = torch.clamp(w_i, min=0.0, max=1.0)
     return w_i
 
 def compute_occupancy(probs: torch.Tensor) -> torch.Tensor:

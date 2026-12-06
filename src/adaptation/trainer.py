@@ -59,6 +59,8 @@ class TargetAdaptationTrainer:
             device_str = "cpu"
         self.device = torch.device(device_str)
         self.model = model.to(self.device)
+        self.use_amp = self.device.type == "cuda"
+        self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
         
         # Freeze classifier, unfreeze backbone + rotation head
         if hasattr(model, "slot_head"):
@@ -115,7 +117,11 @@ class TargetAdaptationTrainer:
         
         self.last_epoch_metrics: Dict[str, float] = {}
     
-    def adapt_epoch(self, target_loader: DataLoader) -> EpochMetrics:
+    def adapt_epoch(
+        self,
+        target_loader: DataLoader,
+        limit_batches: Optional[int] = None,
+    ) -> EpochMetrics:
         """
         Runs one adaptation epoch over the unlabeled target DataLoader.
         
@@ -124,6 +130,10 @@ class TargetAdaptationTrainer:
             per-component telemetry via dictionary keys.
         """
         self.model.train()
+        # Keep BatchNorm running statistics frozen against target occupancy/domain shift
+        for m in self.model.modules():
+            if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d)):
+                m.eval()
         
         running_totals = {
             "loss_total": 0.0,
@@ -136,7 +146,7 @@ class TargetAdaptationTrainer:
         }
         batch_count = 0
         
-        for batch in target_loader:
+        for batch_idx, batch in enumerate(target_loader):
             # Unpack target input tensor regardless of DataLoader schema
             if isinstance(batch, (list, tuple)):
                 x_target = batch[0]
@@ -155,59 +165,62 @@ class TargetAdaptationTrainer:
             # while remaining a valid self-supervised pretext task.
             x_target_180 = torch.flip(x_target, dims=[-1])
             
-            # Forward pass: original
-            logits, z = self.model(x_target)
-            rot_logits_0 = self.model.forward_rotation(z)
-            
-            # Forward pass: freq-inverted
-            _, z_180 = self.model(x_target_180)
-            rot_logits_180 = self.model.forward_rotation(z_180)
-            
-            # Compute masks and weights
-            if hasattr(self.mask_engine, "update_mask"):
-                gamma_k, mean_conf = self.mask_engine.update_mask(logits)
-                w_i = compute_sample_confidence(compute_probs(logits), tau_conf=self.tau_conf)
-                p_occ = compute_occupancy(compute_probs(logits))
-            else:
-                w_i, gamma_k, p_occ = compute_weights_and_masks(
-                    logits, self.mask_engine, tau_conf=self.tau_conf
+            # Forward passes + loss under CUDA AMP (no-op on CPU)
+            with torch.amp.autocast("cuda", enabled=self.use_amp):
+                logits, z = self.model(x_target)
+                rot_logits_0 = self.model.forward_rotation(z)
+                
+                _, z_180 = self.model(x_target_180)
+                rot_logits_180 = self.model.forward_rotation(z_180)
+                
+                logits_fp32 = logits.float()
+                probs_fp32 = compute_probs(logits_fp32)
+                if hasattr(self.mask_engine, "update_mask"):
+                    gamma_k, mean_conf = self.mask_engine.update_mask(logits_fp32)
+                    w_i = compute_sample_confidence(probs_fp32, tau_conf=self.tau_conf)
+                    p_occ = compute_occupancy(probs_fp32)
+                else:
+                    w_i, gamma_k, p_occ = compute_weights_and_masks(
+                        logits_fp32, self.mask_engine, tau_conf=self.tau_conf
+                    )
+                    mean_conf = w_i.mean()
+                
+                # Apply ablation / baseline overrides if specified
+                if not self.enable_category_filtering:
+                    gamma_k = torch.ones_like(gamma_k)
+                if not self.enable_occupancy:
+                    p_occ = torch.ones_like(p_occ)
+                
+                # Format rotation SSL inputs
+                B = rot_logits_0.shape[0]
+                rot_logits = torch.cat([rot_logits_0, rot_logits_180], dim=0)
+                rot_targets = torch.cat([
+                    torch.zeros(B, dtype=torch.long, device=rot_logits_0.device),
+                    torch.ones(B, dtype=torch.long, device=rot_logits_180.device),
+                ], dim=0)
+                
+                # Compute loss
+                loss_dict = self.loss_engine(
+                    logits=logits,
+                    rot_logits=rot_logits,
+                    rot_targets=rot_targets,
+                    category_mask=gamma_k,
+                    occupancy_weight=p_occ if self.enable_occupancy else None,
+                    confidence_weight=w_i if self.enable_confidence_weighting else None,
                 )
-                mean_conf = w_i.mean()
+                
+                total_loss_val = loss_dict.get("loss_total", loss_dict["loss"])
             
-            # Apply ablation / baseline overrides if specified
-            if not self.enable_category_filtering:
-                gamma_k = torch.ones_like(gamma_k)
-            if not self.enable_occupancy:
-                p_occ = torch.ones_like(p_occ)
-            
-            # Format rotation SSL inputs
-            B = rot_logits_0.shape[0]
-            rot_logits = torch.cat([rot_logits_0, rot_logits_180], dim=0)
-            rot_targets = torch.cat([
-                torch.zeros(B, dtype=torch.long, device=rot_logits_0.device),
-                torch.ones(B, dtype=torch.long, device=rot_logits_180.device),
-            ], dim=0)
-            
-            # Compute loss
-            loss_dict = self.loss_engine(
-                logits=logits,
-                rot_logits=rot_logits,
-                rot_targets=rot_targets,
-                category_mask=gamma_k,
-                occupancy_weight=p_occ if self.enable_occupancy else None,
-                confidence_weight=w_i if self.enable_confidence_weighting else None,
-            )
-            
-            total_loss_val = loss_dict.get("loss_total", loss_dict["loss"])
-            
-            # Backward pass, gradient clip & optimization step
+            # Scaled backward pass, gradient clip & optimization step
             self.optimizer.zero_grad()
-            total_loss_val.backward()
+            self.scaler.scale(total_loss_val).backward()
+            self.scaler.unscale_(self.optimizer)
             torch.nn.utils.clip_grad_norm_(
                 [p for p in self.model.parameters() if p.requires_grad],
                 max_norm=1.0,
             )
-            self.optimizer.step()
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
             
             # Accumulate telemetry
             active_cnt = (gamma_k[1:] > 0.5).sum().item() if gamma_k.shape[0] == 7 else (gamma_k > 0.5).sum().item()
@@ -221,6 +234,9 @@ class TargetAdaptationTrainer:
             running_totals["mean_confidence"] += conf_val
             running_totals["active_classes_count"] += float(active_cnt)
             running_totals["occupancy_factor"] += float(p_occ.mean().item())
+
+            if limit_batches is not None and batch_count >= limit_batches:
+                break
         
         num_batches = max(batch_count, 1)
         epoch_averages = {k: v / num_batches for k, v in running_totals.items()}
@@ -235,6 +251,7 @@ class TargetAdaptationTrainer:
         save_path: Optional[str] = None,
         results_path: Optional[str] = None,
         verbose: bool = True,
+        limit_batches: Optional[int] = None,
     ) -> Dict[str, List[float]]:
         """
         Executes multi-epoch adaptation loop, tracks convergence metrics, and persists checkpoints.
@@ -279,7 +296,7 @@ class TargetAdaptationTrainer:
             else:
                 current_temp = getattr(self.mask_engine, "tau_temp", 0.04)
 
-            epoch_loss = self.adapt_epoch(target_loader)
+            epoch_loss = self.adapt_epoch(target_loader, limit_batches=limit_batches)
             scheduler.step()
             metrics = epoch_loss.metrics
             
