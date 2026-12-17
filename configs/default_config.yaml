@@ -122,3 +122,7 @@ evaluation:
     loss_curves: true
     latex_table_export: true
   output_dir: "results/"
+  mushotfi:
+    slot_acc: 41.97
+    occ_mae: 2.12
+    macro_f1: 18.47

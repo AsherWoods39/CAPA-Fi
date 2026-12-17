@@ -349,6 +349,69 @@ When ground-truth `target_slots` are available for validation, apply `match_slot
 
 ---
 
+## Guide C: Running the Project on Kaggle GPU
+
+Run the full training, adaptation, and cross-dataset evaluation pipeline on Kaggle Cloud GPU without storing large datasets in Git or locally.
+
+### 1. Clone the Repository in a Kaggle Notebook
+
+Enable **Accelerator: GPU T4/P100** and **Internet** in the Kaggle notebook settings, then clone the repository and install dependencies:
+
+```python
+!git clone https://github.com/<your-username>/CAPA-Fi.git /kaggle/working/CAPA-Fi
+%cd /kaggle/working/CAPA-Fi
+!pip install -q huggingface_hub pyyaml scipy
+```
+
+### 2. Attach WiMANS Dataset
+
+In the Kaggle notebook right sidebar, click **Add Input**, search for **`wimans`** (`shuokanghuang/wimans`), and click **Add**.
+- [`src/dataset.py`](src/dataset.py) automatically locates `annotation.csv` under `/kaggle/input` and stores preprocessed `float16` tensors in `/tmp/capa_fi_cache` (keeping `/kaggle/working` free for checkpoints and results).
+
+### 3. Download `CSI-BFI-HAR` (Dataset-2 Multi-Subject CSI)
+
+Run this cell inside your Kaggle notebook to pull only the simultaneous multi-subject CSI traces into `/kaggle/working/data/raw/CSI-BFI-HAR`:
+
+```python
+!pip install -q huggingface_hub
+from huggingface_hub import snapshot_download
+
+# Downloads only Dataset-2 (simultaneous multi-subject) CSI traces
+snapshot_download(
+    repo_id="foysalhaque/CSI-BFI-HAR-Dataset",
+    repo_type="dataset",
+    allow_patterns=["Dataset-2/*/CSI/*"],
+    local_dir="/kaggle/working/data/raw/CSI-BFI-HAR"
+)
+```
+
+### 4. Download & Add `EHUNAM` in `/kaggle/input`
+
+1. Download the EHUNAM dataset from Figshare:
+   `https://springernature.figshare.com/articles/dataset/EHUNAM_a_WiFi_CSI-based_dataset_for_human_and_machine_sensing/28541225`
+2. Upload the extracted `<activity_or_combo>/*.npy` folders as a private/public Kaggle Dataset, then attach it to your notebook via **Add Input** so it mounts at `/kaggle/input/<your-ehunam-npy-folder>`.
+
+### 5. Run Source Training & Target Adaptation
+
+```python
+!python -m src.models.train_source --config configs/default_config.yaml
+!python -m src.adaptation.run_adaptation --config configs/default_config.yaml
+```
+
+*(If a Kaggle session stops during source training, resume from `checkpoints/source_resume.pt` with `--resume`.)*
+
+### 6. Run the Full Benchmark & Export LaTeX Tables
+
+```python
+!python -m src.evaluation.benchmark --all-protocols --export-latex \
+    --ehunam-dir /kaggle/input/<your-ehunam-npy-folder> \
+    --csibfi-dir /kaggle/working/data/raw/CSI-BFI-HAR
+```
+
+> **Note:** [`ExternalCSIDataset`](src/dataset_external.py) expects immediate `<activity>/` (or `<activity1+activity2>/` for EHUNAM) subdirectories containing `*.npy` files under each passed directory. Ensure `--ehunam-dir` and `--csibfi-dir` point to the folder level holding those activity directories.
+
+---
+
 ## Configuration Reference (`configs/default_config.yaml`)
 
 | Section | Key | Default | Description |
