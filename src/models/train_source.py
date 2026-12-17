@@ -50,7 +50,9 @@ import yaml
 
 from src.dataset import (
     MultiUserCSIDatasetWithPreprocessing,
-    filter_mapped_activities,
+    _extract_session_id,
+    _has_npy_files,
+    build_wimans_source_df,
     split_by_session,
 )
 from src.evaluation.metrics import evaluate_predictions
@@ -200,10 +202,11 @@ def train_one_epoch(
         x_combined, rot_labels, B = create_rotation_pair(x_aug)
 
         # --- Forward pass + loss under CUDA AMP (no-op on CPU) ---
+        # Run classifier only on original samples z_combined[:B] (skip rotated half)
         optimizer.zero_grad()
         with torch.amp.autocast("cuda", enabled=use_amp):
-            logits_combined, z_combined = model(x_combined)  # [2B, M, K+1], [2B, D]
-            logits = logits_combined[:B]                     # [B, M, K+1]
+            z_combined = model.backbone(x_combined)          # [2B, D]
+            logits = model.classifier(z_combined[:B])        # [B, M, K+1]
             rot_logits = model.forward_rotation(z_combined)  # [2B, 2]
             losses = loss_fn(logits, target_slots, rot_logits, rot_labels)
 
@@ -288,6 +291,9 @@ def validate_one_epoch(
             "slot_wise_accuracy": 0.0,
             "active_slot_accuracy": 0.0,
             "occupancy_mae": 0.0,
+            "macro_f1": 0.0,
+            "macro_f1_active": 0.0,
+            "per_class_f1": {},
         }
 
     logits_cat = torch.cat(all_logits, dim=0)
@@ -303,6 +309,9 @@ def validate_one_epoch(
         "slot_wise_accuracy": eval_metrics["slot_wise_accuracy"],
         "active_slot_accuracy": eval_metrics["active_slot_accuracy"],
         "occupancy_mae": eval_metrics["occupancy_mae"],
+        "macro_f1": eval_metrics["macro_f1"],
+        "macro_f1_active": eval_metrics["macro_f1_active"],
+        "per_class_f1": eval_metrics["per_class_f1"],
     }
 
 
@@ -358,25 +367,47 @@ def train_source(
     model = HARModel.from_config(config).to(device)
     logger.info(f"Model created. Parameters: {sum(p.numel() for p in model.parameters()):,}")
 
-    # --- Build datasets (session-grouped train/val split) and dataloaders ---
+    # --- Build datasets (direct from WiMANS annotation.csv, session-grouped split) ---
     data_cfg = config.get("data", {})
     model_cfg = config.get("model", {})
-    source_split_csv = source_cfg.get("source_split_csv", "splits/source_split.csv")
+    raw_dir = data_cfg.get("raw_data_dir", "data/raw/WiMANS")
+    proc_dir = data_cfg.get("processed_dir", "data/processed/WiMANS")
+    chosen_dir = proc_dir if _has_npy_files(proc_dir) else raw_dir
+    num_slots = int(model_cfg.get("max_users_M", 6))
     val_ratio = float(source_cfg.get("val_ratio", 0.15))
+    source_env = source_cfg.get("source_env", "classroom")
+    source_band = source_cfg.get("source_band", "5GHz")
 
-    if os.path.isfile(source_split_csv):
-        logger.info(f"Loading source dataset from {source_split_csv}")
-        raw_df = pd.read_csv(source_split_csv)
-        filtered_df = filter_mapped_activities(raw_df)
-        logger.info(
-            f"Activity filtering: raw_rows={len(raw_df)}, "
-            f"filtered_out={len(raw_df) - len(filtered_df)}, "
-            f"valid_rows={len(filtered_df)}"
+    default_workers = min(2, os.cpu_count() or 0) if torch.cuda.is_available() else 0
+    num_workers = (
+        int(system_cfg["num_workers"])
+        if system_cfg.get("num_workers") is not None
+        else default_workers
+    )
+    pin_memory = system_cfg.get("pin_memory", True) if torch.cuda.is_available() else False
+    is_kaggle = bool(os.environ.get("KAGGLE_KERNEL_RUN_TYPE")) or os.path.exists("/kaggle")
+    disk_cache_dir = source_cfg.get("disk_cache_dir", "/tmp/capa_fi_cache" if is_kaggle else None)
+    max_ram_cache_mb = 0 if num_workers > 0 else int(source_cfg.get("max_ram_cache_mb", 1024))
+
+    filtered_df = None
+    try:
+        filtered_df = build_wimans_source_df(
+            raw_data_dir=chosen_dir,
+            source_env=source_env,
+            source_band=source_band,
+            num_slots=num_slots,
         )
+        logger.info(
+            f"Built WiMANS source domain directly from annotation.csv "
+            f"(env={source_env}, band={source_band}, valid_rows={len(filtered_df)})"
+        )
+    except FileNotFoundError as e:
+        logger.warning(f"{e} Falling back to synthetic SourceTrainingDataset.")
 
+    if filtered_df is not None and len(filtered_df) > 0:
         train_df, val_df = split_by_session(filtered_df, val_ratio=val_ratio, seed=seed)
-        train_sessions = set(train_df["label"].astype(str).str.split("_").str[1])
-        val_sessions = set(val_df["label"].astype(str).str.split("_").str[1])
+        train_sessions = set(train_df["label"].astype(str).map(_extract_session_id))
+        val_sessions = set(val_df["label"].astype(str).map(_extract_session_id))
         session_overlap = train_sessions & val_sessions
         assert len(session_overlap) == 0, f"Session leakage detected: {session_overlap}"
         logger.info(
@@ -386,17 +417,14 @@ def train_source(
             f"session_overlap={len(session_overlap)}"
         )
 
-        raw_dir = data_cfg.get("raw_data_dir", "data/raw/WiMANS")
-        proc_dir = data_cfg.get("processed_dir", "data/processed/WiMANS")
-        chosen_dir = proc_dir if (Path(proc_dir).exists() and len(list(Path(proc_dir).glob("*.npy"))) > 0) else raw_dir
-
         common_ds_kwargs = dict(
-            annotation_file=source_split_csv,
             data_dir=chosen_dir,
             fixed_length=data_cfg.get("window_size_T", 3000),
-            num_slots=model_cfg.get("max_users_M", 6),
+            num_slots=num_slots,
             in_channels=data_cfg.get("channels_C", 3),
             subcarriers=data_cfg.get("subcarriers_S", 30),
+            disk_cache_dir=disk_cache_dir,
+            max_ram_cache_mb=max_ram_cache_mb,
             auto_download=False,
             strict=False,
         )
@@ -408,7 +436,7 @@ def train_source(
             channels=data_cfg.get("channels_C", 3),
             time_steps=data_cfg.get("window_size_T", 3000),
             subcarriers=data_cfg.get("subcarriers_S", 30),
-            num_slots=model_cfg.get("max_users_M", 6),
+            num_slots=num_slots,
             total_classes=model_cfg.get("total_classes", 7),
         )
         val_ds = SourceTrainingDataset(
@@ -416,17 +444,10 @@ def train_source(
             channels=data_cfg.get("channels_C", 3),
             time_steps=data_cfg.get("window_size_T", 3000),
             subcarriers=data_cfg.get("subcarriers_S", 30),
-            num_slots=model_cfg.get("max_users_M", 6),
+            num_slots=num_slots,
             total_classes=model_cfg.get("total_classes", 7),
         )
 
-    default_workers = min(2, os.cpu_count() or 0) if torch.cuda.is_available() else 0
-    num_workers = (
-        int(system_cfg["num_workers"])
-        if system_cfg.get("num_workers") is not None
-        else default_workers
-    )
-    pin_memory = system_cfg.get("pin_memory", True) if torch.cuda.is_available() else False
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
@@ -447,17 +468,18 @@ def train_source(
     )
 
     # --- Build loss function ---
-    loss_fn = SourceTrainingLoss(lambda_rot_source=lambda_rot_source)
+    no_person_weight = float(source_cfg.get("no_person_weight", 0.25))
+    loss_fn = SourceTrainingLoss(
+        lambda_rot_source=lambda_rot_source,
+        no_person_weight=no_person_weight,
+        num_classes=int(model_cfg.get("total_classes", 7)),
+    )
 
     # --- Build optimizer (dual learning-rate groups) ---
-    # The rotation head requires a higher LR than the main backbone because:
-    #   1. It starts from random initialization and must learn faster.
-    #   2. The backbone gradient signal dominates the L_matched_CE term.
-    #   3. Using the same LR for both causes the rotation head to underfit.
     backbone_lr = source_cfg.get("learning_rate", 1e-3)
     rot_lr = source_cfg.get(
         "learning_rate_rot_head",
-        backbone_lr * 10.0,   # Default: 10× backbone rate
+        backbone_lr * 2.0,   # Balanced 2x backbone rate so rot_head doesn't saturate early
     )
     weight_decay = source_cfg.get("weight_decay", 1e-4)
 
@@ -492,26 +514,26 @@ def train_source(
 
     # --- Optional resume from checkpoints/source_resume.pt ---
     start_epoch = 1
-    best_val_ce = float("inf")
+    best_val_score = float("-inf")
     if resume and os.path.isfile(resume_path):
         resume_ckpt = model.load_checkpoint(resume_path, load_optimizer=optimizer)
         if "scheduler" in resume_ckpt:
             scheduler.load_state_dict(resume_ckpt["scheduler"])
         if use_amp and "scaler" in resume_ckpt:
             scaler.load_state_dict(resume_ckpt["scaler"])
-        best_val_ce = float(resume_ckpt.get("best_val_ce", float("inf")))
+        best_val_score = float(resume_ckpt.get("best_val_score", float("-inf")))
         start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
         logger.info(
             f"Resumed training from {resume_path} at epoch {start_epoch} "
-            f"(best_val_ce={best_val_ce:.4f})"
+            f"(best_val_score={best_val_score:.4f})"
         )
 
     # --- Training loop ---
     logger.info(f"Starting source training for epochs {start_epoch}..{epochs}")
-    logger.info(f"  lambda_rot_source = {lambda_rot_source}")
+    logger.info(f"  lambda_rot_source = {lambda_rot_source}, no_person_weight = {no_person_weight}")
     logger.info(f"  batch_size = {batch_size}, num_workers = {num_workers}, amp = {use_amp}")
     logger.info(f"  learning_rate (backbone)  = {backbone_lr}")
-    logger.info(f"  learning_rate (rot_head)  = {rot_lr}  (10x backbone)")
+    logger.info(f"  learning_rate (rot_head)  = {rot_lr}  ({rot_lr / max(backbone_lr, 1e-12):.1f}x backbone)")
     logger.info(f"  rotation_axis = subcarrier-only (dims=[-1])  [BiLSTM-safe]")
     if limit_batches is not None:
         logger.info(f"  limit_batches = {limit_batches} batches/epoch")
@@ -540,24 +562,37 @@ def train_source(
             limit_batches=limit_batches,
         )
 
+        val_score = (
+            0.6 * val_metrics["active_slot_accuracy"]
+            + 0.4 * val_metrics["slot_wise_accuracy"]
+            - 0.1 * val_metrics["occupancy_mae"]
+        )
+
         scheduler.step()
         elapsed = time.time() - start_time
 
+        per_cls_str = ", ".join(
+            f"{k}:{v:.2f}" for k, v in val_metrics.get("per_class_f1", {}).items()
+        )
         logger.info(
             f"Epoch {epoch}/{epochs} | "
             f"Train Total: {train_metrics['total']:.4f} "
             f"(CE: {train_metrics['matched_ce']:.4f}, Rot: {train_metrics['rotation']:.4f}) | "
-            f"Val CE: {val_metrics['matched_ce']:.4f}, "
+            f"Val Score: {val_score:.4f}, CE: {val_metrics['matched_ce']:.4f}, "
             f"SlotAcc: {val_metrics['slot_wise_accuracy']:.4f}, "
             f"ActiveAcc: {val_metrics['active_slot_accuracy']:.4f}, "
-            f"OccMAE: {val_metrics['occupancy_mae']:.4f} | "
+            f"OccMAE: {val_metrics['occupancy_mae']:.4f}, "
+            f"ActiveF1: {val_metrics.get('macro_f1_active', 0.0):.4f} | "
             f"LR: {scheduler.get_last_lr()[0]:.6f} | "
             f"Time: {elapsed:.1f}s"
         )
+        if per_cls_str:
+            logger.info(f"  Val Per-Class F1 -> {per_cls_str}")
 
-        # --- Save lightweight best model checkpoint (weights only, no optimizer bloat) ---
-        if val_metrics["matched_ce"] < best_val_ce:
-            best_val_ce = val_metrics["matched_ce"]
+        # --- Save lightweight best model checkpoint using composite score (after Epoch 2 warmup) ---
+        warmup_done = (epoch >= 2) or (epochs < 2)
+        if warmup_done and val_score > best_val_score:
+            best_val_score = val_score
             model.save_checkpoint(
                 path=checkpoint_path,
                 epoch=epoch,
@@ -567,7 +602,7 @@ def train_source(
             ckpt_mb = Path(checkpoint_path).stat().st_size / (1024 * 1024)
             logger.info(
                 f"  -> Saved best checkpoint to {checkpoint_path} "
-                f"(val_matched_ce={best_val_ce:.4f}, size={ckpt_mb:.2f} MB)"
+                f"(val_score={best_val_score:.4f}, ActiveAcc={val_metrics['active_slot_accuracy']:.4f}, size={ckpt_mb:.2f} MB)"
             )
 
         # --- Save resumable checkpoint every epoch ---
@@ -579,7 +614,7 @@ def train_source(
             "scheduler": scheduler.state_dict(),
             "scaler": scaler.state_dict(),
             "epoch": epoch,
-            "best_val_ce": best_val_ce,
+            "best_val_score": best_val_score,
             "config": config,
             "train_metrics": train_metrics,
             "val_metrics": val_metrics,

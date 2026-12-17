@@ -115,8 +115,8 @@ def generate_mock_adaptation_batch(
         subcarriers=subcarriers,
         device=device,
     )
-    # 180° inversion flips temporal (dim 2) and subcarrier (dim 3) dimensions
-    x_target_180 = torch.flip(x_target, dims=[-2, -1])
+    # Subcarrier-only inversion (dims=[-1]) matching BiLSTM-safe trainer.py / train_source.py
+    x_target_180 = torch.flip(x_target, dims=[-1])
     
     z = torch.randn(batch_size, latent_dim, device=device, dtype=torch.float32)
     logits = generate_mock_logits(

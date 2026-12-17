@@ -110,6 +110,17 @@ def download_wimans_dataset(
         f"{copied_count} copied, {skipped_count} already existed in {target_dir}."
     )
 
+    # Also link native WiMANS annotation.csv so domain builders work offline
+    for ann_file in downloaded_path.rglob("annotation.csv"):
+        dest_ann = target_dir / "annotation.csv"
+        if not dest_ann.exists():
+            try:
+                os.link(ann_file, dest_ann)
+            except Exception:
+                shutil.copy2(ann_file, dest_ann)
+            logger.info(f"Linked annotation metadata to {dest_ann}.")
+        break
+
     # 3. Optional archive cleanup to reclaim ~50 GB in ~/.cache/kagglehub
     if cleanup_cache:
         user_home = Path(os.environ.get("USERPROFILE", os.path.expanduser("~")))

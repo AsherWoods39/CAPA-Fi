@@ -69,18 +69,23 @@ source_training:
   epochs: 50
   batch_size: 32
   learning_rate: 1.0e-3 # Backbone + classifier learning rate
-  learning_rate_rot_head: 1.0e-2 # Rotation head LR (10x backbone; separate param group)
+  learning_rate_rot_head: 2.0e-3 # Rotation head LR (2x backbone; avoids early SSL saturation)
   weight_decay: 1.0e-4
   grad_clip_norm: 1.0 # Max gradient L2 norm before clipping (0 = disabled)
   optimizer: "AdamW"
   scheduler: "CosineAnnealingLR"
   matcher: "hungarian" # Hungarian Bipartite Matcher for permutation invariance
-  lambda_rot_source: 0.3 # Updated: Lower rotation SSL weight so main classification dominates
+  lambda_rot_source: 0.15 # Balanced rotation SSL weight so activity classification dominates
+  no_person_weight: 0.25 # Downweight Class 0 (NO_PERSON) to prevent empty-slot collapse
+  source_env: "classroom" # WiMANS annotation.csv source environment filter
+  source_band: "5GHz" # WiMANS annotation.csv source Wi-Fi band filter
   checkpoint_path: "checkpoints/source_model.pt"
 
 # --- Target Adaptation Engine: CAPA-Fi (Member 3: Athishta P. A. - YOUR ROLE) ---
 adaptation:
   method: "capa_fi" # "source_only", "shot", "mu_shot_fi", "capa_fi"
+  target_env: "meeting_room" # WiMANS annotation.csv target environment filter
+  target_band: "2.4GHz" # WiMANS annotation.csv target Wi-Fi band filter
   freeze_classifier: true # Strictly enforces requires_grad = False on g_θ
   epochs: 30
   batch_size: 32

@@ -59,6 +59,7 @@ class HARModel(nn.Module):
         total_classes: int = 7,
         rot_hidden_dim: int = 64,
         dropout: float = 0.2,
+        subcarriers: int = 30,
     ):
         super().__init__()
 
@@ -72,6 +73,7 @@ class HARModel(nn.Module):
             temporal_hidden_dim=temporal_hidden_dim,
             temporal_layers=temporal_layers,
             dropout=dropout,
+            subcarriers=subcarriers,
         )
 
         self.classifier = MultiSlotLinear(
@@ -159,6 +161,7 @@ class HARModel(nn.Module):
             total_classes=model_cfg.get("total_classes", 7),
             rot_hidden_dim=model_cfg.get("rot_hidden_dim", 64),
             dropout=model_cfg.get("dropout", 0.2),
+            subcarriers=data_cfg.get("subcarriers_S", 30),
         )
 
     def save_checkpoint(self, path: str, epoch: int = 0, optimizer=None, config=None):

@@ -9,7 +9,7 @@ Provides comprehensive evaluation metrics for multi-user Wi-Fi HAR:
     5. Exact Match Ratio (set-level match across all M slots)
 """
 
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -167,16 +167,60 @@ def compute_exact_match_ratio(
     return sample_matches.mean().item()
 
 
+DEFAULT_CLASS_NAMES: List[str] = [
+    "No-Person",
+    "Walk",
+    "Sit",
+    "Stand",
+    "Fall",
+    "Wave",
+    "Pick-up",
+]
+
+
+def compute_per_class_f1(
+    pred_slots: torch.Tensor,
+    target_slots: torch.Tensor,
+    num_classes: int = 7,
+    class_names: Optional[List[str]] = None,
+    ignore_no_person: bool = True,
+    no_person_idx: int = 0,
+) -> Dict[str, float]:
+    """
+    Computes per-class F1 scores (defaulting to active classes Walk..Pick-up).
+
+    Returns:
+        Dict mapping class name -> F1 score in [0.0, 1.0].
+    """
+    names = class_names or DEFAULT_CLASS_NAMES
+    y_pred = pred_slots.detach().cpu().numpy().flatten()
+    y_true = target_slots.detach().cpu().numpy().flatten()
+
+    labels = [
+        idx for idx in range(num_classes)
+        if not (ignore_no_person and idx == no_person_idx)
+    ]
+    if not labels:
+        return {}
+
+    scores = f1_score(y_true, y_pred, labels=labels, average=None, zero_division=0)
+    return {
+        (names[idx] if idx < len(names) else f"Class_{idx}"): float(score)
+        for idx, score in zip(labels, scores)
+    }
+
+
 def evaluate_predictions(
     logits: torch.Tensor,
     target_slots: torch.Tensor,
     num_classes: int = 7,
     no_person_idx: int = 0,
-) -> Dict[str, float]:
+) -> Dict[str, Any]:
     """
     Runs full evaluation pipeline:
         1. Hungarian bipartite matching to resolve slot permutations
-        2. Computes slot-wise accuracy, active-only accuracy, occupancy MAE, macro F1, exact match.
+        2. Computes slot-wise accuracy, active-only accuracy, occupancy MAE, macro F1,
+           per-class F1 (Walk..Pick-up), and exact match ratio.
 
     Args:
         logits: Model output logits [B, M, K+1]
@@ -194,6 +238,13 @@ def evaluate_predictions(
     occ_mae = compute_occupancy_mae(matched_preds, target_slots, no_person_idx=no_person_idx)
     macro_f1 = compute_macro_f1(matched_preds, target_slots, num_classes=num_classes, ignore_no_person=False)
     macro_f1_active = compute_macro_f1(matched_preds, target_slots, num_classes=num_classes, ignore_no_person=True)
+    per_class_f1 = compute_per_class_f1(
+        matched_preds,
+        target_slots,
+        num_classes=num_classes,
+        ignore_no_person=True,
+        no_person_idx=no_person_idx,
+    )
     exact_match = compute_exact_match_ratio(matched_preds, target_slots)
 
     return {
@@ -202,5 +253,39 @@ def evaluate_predictions(
         "occupancy_mae": occ_mae,
         "macro_f1": macro_f1,
         "macro_f1_active": macro_f1_active,
+        "per_class_f1": per_class_f1,
         "exact_match_ratio": exact_match,
     }
+
+
+@torch.no_grad()
+def evaluate_dataloader(
+    model: torch.nn.Module,
+    dataloader: torch.utils.data.DataLoader,
+    device: Union[str, torch.device] = "cpu",
+    num_classes: int = 7,
+    no_person_idx: int = 0,
+) -> Dict[str, Any]:
+    """
+    Evaluate a model across any DataLoader yielding `(x, target_slots)`
+    (e.g., WiMANS, EHUNAM, or CSI-BFI-HAR) and return full metrics + per-class F1.
+    """
+    model.eval()
+    target_device = torch.device(device)
+    model.to(target_device)
+
+    all_logits: List[torch.Tensor] = []
+    all_targets: List[torch.Tensor] = []
+    for x, target_slots in dataloader:
+        logits, _ = model(x.to(target_device))
+        all_logits.append(logits.detach().float().cpu())
+        all_targets.append(target_slots.detach().cpu())
+
+    if not all_logits:
+        return {}
+    return evaluate_predictions(
+        torch.cat(all_logits, dim=0),
+        torch.cat(all_targets, dim=0),
+        num_classes=num_classes,
+        no_person_idx=no_person_idx,
+    )

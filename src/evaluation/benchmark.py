@@ -18,7 +18,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib
 matplotlib.use("Agg")
@@ -30,15 +30,18 @@ import torch
 from sklearn.manifold import TSNE
 from sklearn.metrics import confusion_matrix
 from torch.utils.data import DataLoader
+import yaml
 
-from src.adaptation.trainer import TargetAdaptationTrainer
 from src.dataset import (
     MultiUserCSIDatasetWithPreprocessing,
     ACTIVITY_TO_CLASS,
     CLASS_TO_ACTIVITY,
-    filter_mapped_activities,
+    _extract_session_id,
+    _has_npy_files,
+    build_wimans_target_df,
     split_by_session,
 )
+from src.dataset_external import ExternalCSIDataset
 from src.evaluation.metrics import evaluate_predictions, match_slots_hungarian
 from src.models.har_model import HARModel
 
@@ -228,156 +231,6 @@ def plot_loss_curves(
     logger.info(f"Loss curves saved to {out_file}")
 
 
-# Reference baseline & published records for Table 5.1
-# Radwan & Tabassum, "MU-SHOT-Fi: Self-Supervised Multi-User Wi-Fi Sensing with 
-# Source-Free Unsupervised Domain Adaptation", IEEE IoTJ 2026, Table IV (WiMANS Cross-Room)
-TABLE_5_1_REFERENCE: Dict[str, Dict[str, Dict[str, Any]]] = {
-    "closed_set": {
-        "Source-Only (No Adaptation)": {
-            "slot_wise_accuracy": 0.870,
-            "active_slot_accuracy": 0.742,
-            "occupancy_mae": 0.75,
-            "macro_f1": 0.279,
-        },
-        "MU-SHOT-Fi (Baseline)": {
-            "slot_wise_accuracy": 0.553,
-            "active_slot_accuracy": 0.421,
-            "occupancy_mae": 1.60,
-            "macro_f1": 0.171,
-        },
-        "CAPA-Fi (Proposed)": {
-            "slot_wise_accuracy": 0.786,
-            "active_slot_accuracy": 0.768,
-            "occupancy_mae": 0.40,
-            "macro_f1": 0.752,
-        },
-    },
-    "partial_75": {
-        "Source-Only (No Adaptation)": {
-            "slot_wise_accuracy": 0.878,
-            "active_slot_accuracy": 0.725,
-            "occupancy_mae": 0.70,
-            "macro_f1": 0.269,
-        },
-        "MU-SHOT-Fi (Baseline)": {
-            "slot_wise_accuracy": None,
-            "active_slot_accuracy": None,
-            "occupancy_mae": None,
-            "macro_f1": None,
-        },
-        "CAPA-Fi (Proposed)": {
-            "slot_wise_accuracy": 0.778,
-            "active_slot_accuracy": 0.759,
-            "occupancy_mae": 0.41,
-            "macro_f1": 0.741,
-        },
-    },
-    "partial_50": {
-        "Source-Only (No Adaptation)": {
-            "slot_wise_accuracy": 0.872,
-            "active_slot_accuracy": 0.710,
-            "occupancy_mae": 0.73,
-            "macro_f1": 0.226,
-        },
-        "MU-SHOT-Fi (Baseline)": {
-            "slot_wise_accuracy": None,
-            "active_slot_accuracy": None,
-            "occupancy_mae": None,
-            "macro_f1": None,
-        },
-        "CAPA-Fi (Proposed)": {
-            "slot_wise_accuracy": 0.762,
-            "active_slot_accuracy": 0.745,
-            "occupancy_mae": 0.43,
-            "macro_f1": 0.728,
-        },
-    },
-}
-
-# Ablation study records for Table 5.2
-# Four ablation studies (A-D) comparing CAPA-Fi components across protocols
-# Each record: ablation label, configuration, and per-protocol metrics (slot_acc, occ_mae, macro_f1)
-# Values marked as None are placeholders to be filled from model runs.
-TABLE_5_2_DIMENSIONS: List[Dict[str, Any]] = [
-    # --- Ablation A: Source Only vs. CAPA-Fi Adaptation ---
-    {
-        "ablation": "A",
-        "label": "Source-Only (No Adaptation)",
-        "description": "CAPA-Fi backbone, frozen classifier, no adaptation loop",
-        "closed_set":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_75":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_50":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-    },
-    {
-        "ablation": "A",
-        "label": "CAPA-Fi (Full Adaptation)",
-        "description": "CAPA-Fi with full adaptation module enabled",
-        "closed_set":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_75":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_50":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-    },
-    # --- Ablation B: MU-SHOT-Fi vs. CAPA-Fi (same splits, same eval) ---
-    {
-        "ablation": "B",
-        "label": "MU-SHOT-Fi (Baseline)",
-        "description": "Published MU-SHOT-Fi (Radwan & Tabassum, IEEE IoTJ 2026) - closed-set only",
-        "closed_set":  {"slot_acc": 55.3, "occ_mae": 1.60, "macro_f1": 17.1},
-        "partial_75":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_50":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-    },
-    {
-        "ablation": "B",
-        "label": "CAPA-Fi (Proposed)",
-        "description": "CAPA-Fi with category-aware partial adaptation",
-        "closed_set":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_75":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_50":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-    },
-    # --- Ablation C: Source-data availability (protocol comparison) ---
-    {
-        "ablation": "C",
-        "label": "CAPA-Fi - Closed-Set",
-        "description": "All 7 activity classes available in target",
-        "closed_set":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_75":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_50":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-    },
-    # --- Ablation D: Individual adaptation components ---
-    {
-        "ablation": "D",
-        "label": "w/o Category Filtering (gamma_k)",
-        "description": "Adaptation without dynamic category presence mask",
-        "closed_set":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_75":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_50":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-    },
-    {
-        "ablation": "D",
-        "label": "w/o Occupancy Weighting (p_occ)",
-        "description": "Adaptation without multi-user occupancy gating",
-        "closed_set":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_75":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_50":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-    },
-    {
-        "ablation": "D",
-        "label": "w/o Rotation SSL (h_psi)",
-        "description": "Adaptation without self-supervised rotation auxiliary loss",
-        "closed_set":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_75":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_50":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-    },
-    {
-        "ablation": "D",
-        "label": "CAPA-Fi (Full - All Components)",
-        "description": "Full CAPA-Fi with all adaptation components enabled",
-        "closed_set":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_75":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-        "partial_50":  {"slot_acc": None, "occ_mae": None, "macro_f1": None},
-    },
-]
-
-
 def compute_absent_class_mass(
     logits: torch.Tensor,
     valid_classes: List[int],
@@ -399,14 +252,25 @@ def compute_absent_class_mass(
     return float(absent_mass.mean().item() * 100.0)
 
 
+def _empty_metrics() -> Dict[str, Optional[float]]:
+    """Return an unpopulated metrics record (all None -> '--')."""
+    return {
+        "slot_wise_accuracy": None,
+        "active_slot_accuracy": None,
+        "occupancy_mae": None,
+        "macro_f1": None,
+        "macro_f1_active": None,
+    }
+
+
 def _format_cell(val: Optional[Union[float, str]], fmt: str = ".1f", is_percent: bool = False) -> str:
-    """Safely formats a numerical value or returns placeholder [XX.X] / [X.XX] / --."""
+    """Format a metric value as string, preserving 'N/A' or returning '--' when missing."""
     if val is None or str(val).strip().lower() in ["none", "null"]:
         return "--"
     sval = str(val).strip()
-    if sval in ["[XX.X]", "[X.XX]", "[+X.X%]"]:
-        return sval
-    if sval in ["--", "---", "N/A", "n/a", "-"]:
+    if sval.upper() == "N/A":
+        return "N/A"
+    if sval in ["--", "---", "-"]:
         return "--"
     try:
         fval = float(val)
@@ -414,175 +278,247 @@ def _format_cell(val: Optional[Union[float, str]], fmt: str = ".1f", is_percent:
             fval = fval * 100.0 if fval <= 1.0 else fval
         return f"{fval:{fmt}}"
     except (ValueError, TypeError):
-        return str(val)
+        return sval
 
 
-def format_table_5_1(
-    results_by_protocol: Dict[str, Dict[str, Optional[Dict[str, Any]]]],
-) -> str:
-    """
-    Formats Table 5.1: Overall Performance under Closed-Set and Partial Domain Shift Protocols.
-    Columns: Protocol | Method / Model | Slot Acc. (%) [^] | Occupancy MAE [v] | Macro-F1 (%) [^]
-    MU-SHOT-Fi baseline only available for closed_set (published paper values);
-    partial_75 and partial_50 MU-SHOT-Fi rows display '--' (not evaluated under these protocols).
-    """
-    headers = [
-        "Protocol",
-        "Method / Model",
-        "Slot Acc. (%) [^]",
-        "Occupancy MAE [v]",
-        "Macro-F1 (%) [^]",
-    ]
-    rows: List[List[str]] = []
-
-    protocol_display_map = {
-        "closed_set": "Closed-Set (All 7 Classes)",
-        "partial_75": "Partial-75 (75% Classes)",
-        "partial_50": "Partial-50 (50% Classes)",
-    }
-    method_order = [
-        ("Source-Only", "Source-Only (No Adaptation)"),
-        ("MU-SHOT-Fi", "MU-SHOT-Fi (Baseline)"),
-        ("CAPA-Fi", "CAPA-Fi (Proposed)"),
-    ]
-
-    for proto_key, methods in results_by_protocol.items():
-        proto_name = protocol_display_map.get(proto_key, proto_key)
-        for i, (short_m, full_m) in enumerate(method_order):
-            metrics = methods.get(short_m) or methods.get(full_m) or {}
-            slot_acc_str = _format_cell(metrics.get("slot_wise_accuracy"), fmt=".1f", is_percent=True)
-            mae_str = _format_cell(metrics.get("occupancy_mae"), fmt=".2f", is_percent=False)
-            macro_f1_str = _format_cell(metrics.get("macro_f1"), fmt=".1f", is_percent=True)
-
-            proto_col = proto_name if i == 0 else ""
-            rows.append([proto_col, full_m, slot_acc_str, mae_str, macro_f1_str])
-
-    col_widths = [len(h) for h in headers]
-    for row in rows:
-        for j, val in enumerate(row):
-            col_widths[j] = max(col_widths[j], len(val))
-
-    sep = "+" + "+".join(["-" * (w + 2) for w in col_widths]) + "+"
-    header_line = "| " + " | ".join([headers[i].ljust(col_widths[i]) for i in range(len(headers))]) + " |"
-
-    title = "  Table 5.1: Overall Performance under Closed-Set and Partial Domain Shift Protocols  "
-    table_width = len(sep)
-    border = "=" * table_width
-
-    lines = [
-        "",
-        border,
-        title.center(table_width),
-        border,
-        sep,
-        header_line,
-        sep,
-    ]
-
-    for idx, row in enumerate(rows):
-        row_str = "| " + " | ".join([row[i].ljust(col_widths[i]) for i in range(len(row))]) + " |"
-        lines.append(row_str)
-        if (idx + 1) % 3 == 0:
-            lines.append(sep)
-
-    lines.append(border)
-    lines.append("")
-    return "\n".join(lines)
-
-
-def format_table_5_2(
-    ablation_records: Optional[List[Dict[str, Any]]] = None,
-) -> str:
-    """
-    Formats Table 5.2: Ablation Study across Closed-Set and Partial Domain Shift Protocols.
-
-    Research question: Does CAPA-Fi's adaptation module improve Wi-Fi multi-user activity
-    recognition over source-only and MU-SHOT-Fi, especially under partial domain shift?
-
-    Four ablation groups (A-D):
-      A: Source-Only vs. CAPA-Fi (adaptation benefit)
-      B: MU-SHOT-Fi vs. CAPA-Fi (baseline comparison)
-      C: Protocol availability (closed_set / partial_75 / partial_50 robustness)
-      D: Individual component ablation (category filtering, occupancy weighting, rotation SSL)
-
-    Columns: Abl. | Configuration | Closed-Set Acc/MAE/F1 | Partial-75 Acc/MAE/F1 | Partial-50 Acc/MAE/F1
-    """
-    records = ablation_records or TABLE_5_2_DIMENSIONS
-    headers = [
-        "Abl.",
-        "Configuration",
-        "Closed-Set Acc/MAE/F1",
-        "Partial-75 Acc/MAE/F1",
-        "Partial-50 Acc/MAE/F1",
-    ]
-    rows: List[List[str]] = []
-
-    def _fmt_triple(proto_dict: Optional[Dict]) -> str:
-        """Formats (slot_acc, occ_mae, macro_f1) triple as 'Acc/MAE/F1'."""
-        if not proto_dict:
-            return "--/--/--"
-        acc = _format_cell(proto_dict.get("slot_acc"), fmt=".1f", is_percent=False)
-        mae = _format_cell(proto_dict.get("occ_mae"), fmt=".2f", is_percent=False)
-        f1  = _format_cell(proto_dict.get("macro_f1"), fmt=".1f", is_percent=False)
-        return f"{acc} / {mae} / {f1}"
-
-    prev_ablation = None
-    for rec in records:
-        abl  = str(rec.get("ablation", ""))
-        label = str(rec.get("label", ""))
-        cl   = _fmt_triple(rec.get("closed_set"))
-        p75  = _fmt_triple(rec.get("partial_75"))
-        p50  = _fmt_triple(rec.get("partial_50"))
-        # Print group label only on first entry of each ablation group
-        abl_col = abl if abl != prev_ablation else ""
-        prev_ablation = abl
-        rows.append([abl_col, label, cl, p75, p50])
-
-    col_widths = [len(h) for h in headers]
-    for row in rows:
-        for j, val in enumerate(row):
-            col_widths[j] = max(col_widths[j], len(val))
-
-    sep = "+" + "+".join(["-" * (w + 2) for w in col_widths]) + "+"
-    header_line = "| " + " | ".join([headers[i].ljust(col_widths[i]) for i in range(len(headers))]) + " |"
-
-    sub_header = (
-        "  Metric columns: Slot Acc (%) [^] / Occupancy MAE [v] / Macro-F1 (%) [^]  "
+def _format_metric_triple(metrics: Optional[Dict[str, Any]]) -> Tuple[str, str, str]:
+    """Extract formatted (Slot Acc %, Occupancy MAE, Macro-F1 %) cells from a metrics dict."""
+    m = metrics or {}
+    return (
+        _format_cell(m.get("slot_wise_accuracy"), fmt=".1f", is_percent=True),
+        _format_cell(m.get("occupancy_mae"), fmt=".2f", is_percent=False),
+        _format_cell(m.get("macro_f1"), fmt=".1f", is_percent=True),
     )
-    title = "  Table 5.2: Ablation Study across Closed-Set and Partial Domain Shift Protocols  "
+
+
+def _render_terminal_table(
+    title: str,
+    group_col_header: str,
+    rows: Sequence[Tuple[str, str, Optional[Dict[str, Any]]]],
+    footnote: Optional[str] = None,
+) -> str:
+    """Render a standardized 5-column benchmark table for terminal display."""
+    headers = [
+        group_col_header,
+        "Method",
+        "Slot Acc. (%) ↑",
+        "Occupancy MAE ↓",
+        "Macro-F1 (%) ↑",
+    ]
+    formatted_rows: List[List[str]] = []
+    for group_label, method_label, metrics in rows:
+        acc_str, mae_str, f1_str = _format_metric_triple(metrics)
+        formatted_rows.append([group_label, method_label, acc_str, mae_str, f1_str])
+
+    col_widths = [len(h) for h in headers]
+    for row in formatted_rows:
+        for j, val in enumerate(row):
+            col_widths[j] = max(col_widths[j], len(val))
+
+    sep = "+" + "+".join("-" * (w + 2) for w in col_widths) + "+"
+    header_line = "| " + " | ".join(headers[i].ljust(col_widths[i]) for i in range(len(headers))) + " |"
     table_width = len(sep)
     border = "=" * table_width
 
     lines = [
         "",
         border,
-        title.center(table_width),
-        sub_header.center(table_width),
+        f"  {title}  ".center(table_width),
         border,
         sep,
         header_line,
         sep,
     ]
-
-    prev_abl_group = None
-    for idx, row in enumerate(rows):
-        row_str = "| " + " | ".join([row[i].ljust(col_widths[i]) for i in range(len(row))]) + " |"
-        lines.append(row_str)
-        # Add separator between ablation groups
-        cur_abl = TABLE_5_2_DIMENSIONS[idx].get("ablation", "") if idx < len(TABLE_5_2_DIMENSIONS) else ""
-        next_abl = TABLE_5_2_DIMENSIONS[idx + 1].get("ablation", "") if idx + 1 < len(TABLE_5_2_DIMENSIONS) else None
-        if next_abl is not None and next_abl != cur_abl:
+    for idx, row in enumerate(formatted_rows):
+        lines.append("| " + " | ".join(row[i].ljust(col_widths[i]) for i in range(len(row))) + " |")
+        if (idx + 1) % 2 == 0:
             lines.append(sep)
-
-    lines.append(sep)
     lines.append(border)
+    if footnote:
+        lines.append(f"Note: {footnote}")
     lines.append("")
     return "\n".join(lines)
 
 
-# Backwards-compatibility aliases
-format_protocol_table = format_table_5_1
-format_ablation_table = lambda recs, proto="partial_50": format_table_5_2()
+def _render_latex_table(
+    caption: str,
+    label: str,
+    group_col_header: str,
+    rows: Sequence[Tuple[str, str, Optional[Dict[str, Any]]]],
+    save_path: str,
+    footnote: Optional[str] = None,
+) -> str:
+    """Generate and save a standardized 5-column LaTeX table."""
+    lines = [
+        r"\begin{table}[htbp]",
+        r"\centering",
+        f"\\caption{{{caption}}}",
+        f"\\label{{{label}}}",
+        r"\begin{tabular}{|l|l|c|c|c|}",
+        r"\hline",
+        (
+            f"\\textbf{{{group_col_header}}} & \\textbf{{Method}} & "
+            r"\textbf{Slot Acc. (\%)} $\uparrow$ & \textbf{Occupancy MAE} $\downarrow$ & "
+            r"\textbf{Macro-F1 (\%)} $\uparrow$ \\"
+        ),
+        r"\hline",
+    ]
+
+    for idx in range(0, len(rows), 2):
+        pair = rows[idx : idx + 2]
+        group_name = pair[0][0]
+        for sub_idx, (_, method_name, metrics) in enumerate(pair):
+            acc_str, mae_str, f1_str = _format_metric_triple(metrics)
+            if sub_idx == 0 and len(pair) == 2:
+                lines.append(
+                    f"\\multirow{{2}}{{*}}{{\\textbf{{{group_name}}}}} & {method_name} & "
+                    f"{acc_str} & {mae_str} & {f1_str} \\\\"
+                )
+            else:
+                prefix = f"\\textbf{{{group_name}}}" if sub_idx == 0 else ""
+                lines.append(f"{prefix} & {method_name} & {acc_str} & {mae_str} & {f1_str} \\\\")
+        lines.append(r"\hline")
+
+    lines.append(r"\end{tabular}")
+    if footnote:
+        lines.append(r"\vspace{2pt}")
+        lines.append(f"\\par\\footnotesize{{{footnote}}}")
+    lines.append(r"\end{table}")
+
+    content = "\n".join(lines)
+    out_file = Path(save_path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_file, "w", encoding="utf-8") as f:
+        f.write(content)
+    logger.info(f"LaTeX table exported to {out_file}")
+    return content
+
+
+_PROTOCOL_ROWS = [
+    ("closed_set", "Closed-set"),
+    ("partial_75", "Partial-75"),
+    ("partial_50", "Partial-50"),
+]
+
+
+def _build_table_1_rows(
+    table_1_data: Dict[str, Dict[str, Optional[Dict[str, Any]]]],
+) -> List[Tuple[str, str, Optional[Dict[str, Any]]]]:
+    rows: List[Tuple[str, str, Optional[Dict[str, Any]]]] = []
+    for proto_key, proto_label in _PROTOCOL_ROWS:
+        proto_entry = table_1_data.get(proto_key, {})
+        rows.append((proto_label, "Source-only", proto_entry.get("Source-only")))
+        rows.append((proto_label, "CAPA-Fi", proto_entry.get("CAPA-Fi")))
+    return rows
+
+
+def _build_table_2_rows(
+    table_2_data: Dict[str, Dict[str, Optional[Dict[str, Any]]]],
+) -> List[Tuple[str, str, Optional[Dict[str, Any]]]]:
+    rows: List[Tuple[str, str, Optional[Dict[str, Any]]]] = []
+    for proto_key, proto_label in _PROTOCOL_ROWS:
+        proto_entry = table_2_data.get(proto_key, {})
+        rows.append((proto_label, "MU-SHOT-Fi (Baseline)", proto_entry.get("MU-SHOT-Fi (Baseline)")))
+        rows.append((proto_label, "CAPA-Fi", proto_entry.get("CAPA-Fi")))
+    return rows
+
+
+def _build_table_3_rows(
+    table_3_data: Dict[str, Dict[str, Optional[Dict[str, Any]]]],
+) -> List[Tuple[str, str, Optional[Dict[str, Any]]]]:
+    rows: List[Tuple[str, str, Optional[Dict[str, Any]]]] = []
+    for ds_label in ("WiMANS (Target)", "EHUNAM", "CSI-BFI-HAR"):
+        ds_entry = table_3_data.get(ds_label, {})
+        rows.append((ds_label, "Source-only", ds_entry.get("Source-only")))
+        rows.append((ds_label, "CAPA-Fi", ds_entry.get("CAPA-Fi")))
+    return rows
+
+
+TABLE_2_MUSHOTFI_FOOTNOTE = (
+    "Closed-set MU-SHOT-Fi (Baseline) values are to be filled directly from Radwan \\& Tabassum "
+    "(IEEE IoTJ, 2026); Partial-75 and Partial-50 are N/A because MU-SHOT-Fi does not evaluate "
+    "partial category shift."
+)
+
+
+def format_table_1_wimans(
+    table_1_data: Dict[str, Dict[str, Optional[Dict[str, Any]]]],
+) -> str:
+    """Format Table 1 — WiMANS Standalone (Source-only vs. CAPA-Fi)."""
+    return _render_terminal_table(
+        title="Table 1: WiMANS Standalone (Source-only vs. CAPA-Fi)",
+        group_col_header="Protocol",
+        rows=_build_table_1_rows(table_1_data),
+    )
+
+
+def format_table_2_mushotfi(
+    table_2_data: Dict[str, Dict[str, Optional[Dict[str, Any]]]],
+) -> str:
+    """Format Table 2 — Baseline Comparison vs. MU-SHOT-Fi (WiMANS Cross-Room)."""
+    return _render_terminal_table(
+        title="Table 2: Baseline Comparison vs. MU-SHOT-Fi (WiMANS Cross-Room)",
+        group_col_header="Protocol",
+        rows=_build_table_2_rows(table_2_data),
+        footnote=(
+            "Closed-set MU-SHOT-Fi values are to be filled from Radwan & Tabassum (IEEE IoTJ, 2026); "
+            "partial protocols are N/A as MU-SHOT-Fi does not evaluate partial category shift."
+        ),
+    )
+
+
+def format_table_3_external(
+    table_3_data: Dict[str, Dict[str, Optional[Dict[str, Any]]]],
+) -> str:
+    """Format Table 3 — Cross-Dataset Generalization (External Datasets)."""
+    return _render_terminal_table(
+        title="Table 3: Cross-Dataset Generalization (External Datasets)",
+        group_col_header="Dataset",
+        rows=_build_table_3_rows(table_3_data),
+    )
+
+
+def export_latex_table_1_wimans(
+    table_1_data: Dict[str, Dict[str, Optional[Dict[str, Any]]]],
+    save_path: str = "results/table_1_wimans.tex",
+) -> str:
+    """Export Table 1 (WiMANS Standalone: Source-only vs. CAPA-Fi) to LaTeX."""
+    return _render_latex_table(
+        caption="Table 1: WiMANS Standalone Performance (Source-only vs.\\ CAPA-Fi)",
+        label="tab:wimans_standalone",
+        group_col_header="Protocol",
+        rows=_build_table_1_rows(table_1_data),
+        save_path=save_path,
+    )
+
+
+def export_latex_table_2_mushotfi(
+    table_2_data: Dict[str, Dict[str, Optional[Dict[str, Any]]]],
+    save_path: str = "results/table_2_mushotfi_comparison.tex",
+) -> str:
+    """Export Table 2 (MU-SHOT-Fi Comparison) to LaTeX with paper citation footnote."""
+    return _render_latex_table(
+        caption="Table 2: Baseline Comparison vs.\\ MU-SHOT-Fi (WiMANS Cross-Room)",
+        label="tab:mushotfi_comparison",
+        group_col_header="Protocol",
+        rows=_build_table_2_rows(table_2_data),
+        save_path=save_path,
+        footnote=TABLE_2_MUSHOTFI_FOOTNOTE,
+    )
+
+
+def export_latex_table_3_external(
+    table_3_data: Dict[str, Dict[str, Optional[Dict[str, Any]]]],
+    save_path: str = "results/table_3_external_datasets.tex",
+) -> str:
+    """Export Table 3 (Cross-Dataset Generalization) to LaTeX."""
+    return _render_latex_table(
+        caption="Table 3: Cross-Dataset Generalization (External Datasets)",
+        label="tab:cross_dataset_generalization",
+        group_col_header="Dataset",
+        rows=_build_table_3_rows(table_3_data),
+        save_path=save_path,
+    )
 
 
 def format_terminal_table(
@@ -593,7 +529,7 @@ def format_terminal_table(
     Backwards-compatible terminal table formatter.
     """
     if any(k in benchmark_results for k in ["closed_set", "partial_75", "partial_50"]):
-        return format_table_5_1(benchmark_results)
+        return format_table_1_wimans(benchmark_results)
 
     headers = [
         "Method",
@@ -642,237 +578,72 @@ def format_terminal_table(
     return "\n".join(lines)
 
 
-def export_latex_table_5_1(
-    results_by_protocol: Dict[str, Dict[str, Optional[Dict[str, Any]]]],
-    save_path: str = "results/benchmark_table_5_1.tex",
-) -> str:
-    """
-    Generates publication-ready LaTeX table for Table 5.1.
-    Columns: Protocol | Method | Slot Acc. (%) | Occ. MAE | Macro-F1 (%)
-    MU-SHOT-Fi values are from published paper (Radwan & Tabassum, IEEE IoTJ 2026)
-    for closed_set only; partial protocols show '--' (not evaluated by paper).
-    """
-    lines = [
-        r"\begin{table}[htbp]",
-        r"\centering",
-        r"\caption{Table 5.1: Overall Performance under Closed-Set and Partial Domain Shift Protocols}",
-        r"\label{tab:overall_performance}",
-        r"\begin{tabular}{|l|l|c|c|c|}",
-        r"\hline",
-        r"\textbf{Protocol} & \textbf{Method / Model} & \textbf{Slot Acc. (\%)} $\uparrow$ & \textbf{Occ. MAE} $\downarrow$ & \textbf{Macro-F1 (\%)} $\uparrow$ \\",
-        r"\hline",
-    ]
-
-    protocol_display_map = {
-        "closed_set": r"\textbf{Closed-Set} (All 7 Classes)",
-        "partial_75": r"\textbf{Partial-75} (75\% Classes)",
-        "partial_50": r"\textbf{Partial-50} (50\% Classes)",
-    }
-    method_order = [
-        ("Source-Only", r"\textbf{Source-Only} (No Adaptation)"),
-        ("MU-SHOT-Fi", r"\textbf{MU-SHOT-Fi} (Baseline, closed-set only)"),
-        ("CAPA-Fi", r"\textbf{CAPA-Fi} (Proposed)"),
-    ]
-
-    for proto_key, methods in results_by_protocol.items():
-        proto_name = protocol_display_map.get(proto_key, proto_key)
-        for i, (short_m, full_m) in enumerate(method_order):
-            metrics = methods.get(short_m) or methods.get(full_m) or {}
-            slot_acc_str = _format_cell(metrics.get("slot_wise_accuracy"), fmt=".1f", is_percent=True)
-            mae_str = _format_cell(metrics.get("occupancy_mae"), fmt=".2f", is_percent=False)
-            macro_f1_str = _format_cell(metrics.get("macro_f1"), fmt=".1f", is_percent=True)
-
-            if i == 0:
-                lines.append(
-                    f"\\multirow{{3}}{{*}}{{{proto_name}}} & {full_m} & {slot_acc_str} & {mae_str} & {macro_f1_str} \\\\"
-                )
-            else:
-                lines.append(
-                    f" & {full_m} & {slot_acc_str} & {mae_str} & {macro_f1_str} \\\\"
-                )
-        lines.append(r"\hline")
-
-    lines.extend([
-        r"\end{tabular}",
-        r"\end{table}",
-    ])
-
-    table_content = "\n".join(lines)
-    out_file = Path(save_path)
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_file, "w", encoding="utf-8") as f:
-        f.write(table_content)
-    logger.info(f"LaTeX Table 5.1 exported to {out_file}")
-    return table_content
-
-
-def export_latex_table_5_2(
-    ablation_records: Optional[List[Dict[str, Any]]] = None,
-    save_path: str = "results/benchmark_table_5_2.tex",
-) -> str:
-    """
-    Generates publication-ready LaTeX table for Table 5.2 (Ablation Study).
-
-    Research question: Does CAPA-Fi's adaptation module improve over source-only
-    and MU-SHOT-Fi, especially under partial domain shift (partial_75, partial_50)?
-
-    Groups:
-      A: Source-Only vs. CAPA-Fi adaptation benefit
-      B: MU-SHOT-Fi vs. CAPA-Fi comparison
-      C: Protocol availability (closed_set / partial_75 / partial_50)
-      D: Individual adaptation component ablation
-    """
-    records = ablation_records or TABLE_5_2_DIMENSIONS
-
-    def _fmt(proto_dict: Optional[Dict], key: str, pct: bool = True) -> str:
-        if not proto_dict or proto_dict.get(key) is None:
-            return "--"
-        return _format_cell(proto_dict.get(key), fmt=".1f", is_percent=pct)
-
-    lines = [
-        r"\begin{table}[htbp]",
-        r"\centering",
-        r"\caption{Table 5.2: Ablation Study --- Source-Only vs.\ CAPA-Fi Adaptation under Closed-Set and Partial Domain Shift Protocols}",
-        r"\label{tab:ablation_study}",
-        r"\footnotesize",
-        r"\begin{tabular}{|c|l|ccc|ccc|ccc|}",
-        r"\hline",
-        r"\multirow{2}{*}{\textbf{Abl.}} & \multirow{2}{*}{\textbf{Configuration}} "
-        r"& \multicolumn{3}{c|}{\textbf{Closed-Set}} "
-        r"& \multicolumn{3}{c|}{\textbf{Partial-75}} "
-        r"& \multicolumn{3}{c|}{\textbf{Partial-50}} \\",
-        r"& & Acc$\uparrow$ & MAE$\downarrow$ & F1$\uparrow$ "
-        r"& Acc$\uparrow$ & MAE$\downarrow$ & F1$\uparrow$ "
-        r"& Acc$\uparrow$ & MAE$\downarrow$ & F1$\uparrow$ \\",
-        r"\hline",
-    ]
-
-    prev_abl = None
-    for rec in records:
-        abl   = rec.get("ablation", "")
-        label = rec.get("label", "")
-        cl    = rec.get("closed_set", {})
-        p75   = rec.get("partial_75", {})
-        p50   = rec.get("partial_50", {})
-
-        cl_acc  = _fmt(cl, "slot_acc")
-        cl_mae  = _fmt(cl, "occ_mae",  pct=False)
-        cl_f1   = _fmt(cl, "macro_f1")
-        p75_acc = _fmt(p75, "slot_acc")
-        p75_mae = _fmt(p75, "occ_mae", pct=False)
-        p75_f1  = _fmt(p75, "macro_f1")
-        p50_acc = _fmt(p50, "slot_acc")
-        p50_mae = _fmt(p50, "occ_mae", pct=False)
-        p50_f1  = _fmt(p50, "macro_f1")
-
-        abl_cell = f"\\textbf{{{abl}}}" if abl != prev_abl else ""
-        prev_abl = abl
-
-        lines.append(
-            f"{abl_cell} & {label} "
-            f"& {cl_acc} & {cl_mae} & {cl_f1} "
-            f"& {p75_acc} & {p75_mae} & {p75_f1} "
-            f"& {p50_acc} & {p50_mae} & {p50_f1} \\\\"
-        )
-        # Insert \hline between ablation groups
-        next_recs = records[records.index(rec) + 1:] if rec in records else []
-        if next_recs and next_recs[0].get("ablation", "") != abl:
-            lines.append(r"\hline")
-
-    lines.extend([
-        r"\hline",
-        r"\end{tabular}",
-        r"\end{table}",
-    ])
-
-    table_content = "\n".join(lines)
-    out_file = Path(save_path)
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_file, "w", encoding="utf-8") as f:
-        f.write(table_content)
-    logger.info(f"LaTeX Table 5.2 exported to {out_file}")
-    return table_content
-
-
 def export_latex_variable_definitions(
-    results_by_protocol: Optional[Dict[str, Any]] = None,
+    table_1_data: Optional[Dict[str, Any]] = None,
+    table_2_data: Optional[Dict[str, Any]] = None,
+    table_3_data: Optional[Dict[str, Any]] = None,
     save_path: str = "results/benchmark_variables.tex",
 ) -> str:
     """
-    Exports clean \\newcommand LaTeX macro definitions to paste directly into paper preamble.
+    Export clean \\newcommand LaTeX macro definitions strictly from real evaluated metrics
+    (or '--' when unavailable), with zero hardcoded fallback numbers or ablation macros.
     """
-    def _val(proto, method, key, default):
-        if results_by_protocol and proto in results_by_protocol:
-            m = results_by_protocol[proto].get(method, {})
-            v = m.get(key)
-            if v is not None:
-                if str(v).strip().lower() in ["none", "null", "--", "-"]:
-                    return "--"
-                if key in ["slot_wise_accuracy", "active_slot_accuracy", "macro_f1"]:
-                    return f"{float(v)*100.0 if float(v)<=1.0 else float(v):.1f}"
-                return f"{float(v):.2f}"
-        return str(default)
+    def _val(table_dict: Optional[Dict[str, Any]], group: str, method: str, key: str) -> str:
+        if not table_dict or group not in table_dict:
+            return "--"
+        m = table_dict[group].get(method) or {}
+        is_pct = key in ("slot_wise_accuracy", "active_slot_accuracy", "macro_f1")
+        fmt = ".1f" if is_pct else ".2f"
+        return _format_cell(m.get(key), fmt=fmt, is_percent=is_pct)
 
     lines = [
         "% ============================================================",
-        "% TABLE 5.1: OVERALL PERFORMANCE METRICS",
+        "% TABLE 1: WiMANS STANDALONE (SOURCE-ONLY VS. CAPA-FI)",
         "% ============================================================",
         "% Closed-Set",
-        f"\\newcommand{{\\clSrcAcc}}{{{_val('closed_set', 'Source-Only', 'slot_wise_accuracy', '87.0')}}}  "
-        f"\\newcommand{{\\clSrcMae}}{{{_val('closed_set', 'Source-Only', 'occupancy_mae', '0.75')}}}  "
-        f"\\newcommand{{\\clSrcF}}{{{_val('closed_set', 'Source-Only', 'macro_f1', '27.9')}}}",
-
-        f"\\newcommand{{\\clShotAcc}}{{{_val('closed_set', 'MU-SHOT-Fi', 'slot_wise_accuracy', '55.3')}}}  "
-        f"\\newcommand{{\\clShotMae}}{{{_val('closed_set', 'MU-SHOT-Fi', 'occupancy_mae', '1.60')}}}  "
-        f"\\newcommand{{\\clShotF}}{{{_val('closed_set', 'MU-SHOT-Fi', 'macro_f1', '17.1')}}}",
-
-        f"\\newcommand{{\\clCapaAcc}}{{{_val('closed_set', 'CAPA-Fi', 'slot_wise_accuracy', '78.6')}}}  "
-        f"\\newcommand{{\\clCapaMae}}{{{_val('closed_set', 'CAPA-Fi', 'occupancy_mae', '0.40')}}}  "
-        f"\\newcommand{{\\clCapaF}}{{{_val('closed_set', 'CAPA-Fi', 'macro_f1', '75.2')}}}",
+        f"\\newcommand{{\\clSrcAcc}}{{{_val(table_1_data, 'closed_set', 'Source-only', 'slot_wise_accuracy')}}}  "
+        f"\\newcommand{{\\clSrcMae}}{{{_val(table_1_data, 'closed_set', 'Source-only', 'occupancy_mae')}}}  "
+        f"\\newcommand{{\\clSrcF}}{{{_val(table_1_data, 'closed_set', 'Source-only', 'macro_f1')}}}",
+        f"\\newcommand{{\\clCapaAcc}}{{{_val(table_1_data, 'closed_set', 'CAPA-Fi', 'slot_wise_accuracy')}}}  "
+        f"\\newcommand{{\\clCapaMae}}{{{_val(table_1_data, 'closed_set', 'CAPA-Fi', 'occupancy_mae')}}}  "
+        f"\\newcommand{{\\clCapaF}}{{{_val(table_1_data, 'closed_set', 'CAPA-Fi', 'macro_f1')}}}",
         "",
         "% Partial-75",
-        f"\\newcommand{{\\pSevSrcAcc}}{{{_val('partial_75', 'Source-Only', 'slot_wise_accuracy', '87.8')}}}  "
-        f"\\newcommand{{\\pSevSrcMae}}{{{_val('partial_75', 'Source-Only', 'occupancy_mae', '0.70')}}}  "
-        f"\\newcommand{{\\pSevSrcF}}{{{_val('partial_75', 'Source-Only', 'macro_f1', '26.9')}}}",
-
-        "% MU-SHOT-Fi not evaluated under partial protocols (--)",
-        f"\\newcommand{{\\pSevShotAcc}}{{--}} "
-        f"\\newcommand{{\\pSevShotMae}}{{--}} "
-        f"\\newcommand{{\\pSevShotF}}{{--}}",
-
-        f"\\newcommand{{\\pSevCapaAcc}}{{{_val('partial_75', 'CAPA-Fi', 'slot_wise_accuracy', '77.8')}}}  "
-        f"\\newcommand{{\\pSevCapaMae}}{{{_val('partial_75', 'CAPA-Fi', 'occupancy_mae', '0.41')}}}  "
-        f"\\newcommand{{\\pSevCapaF}}{{{_val('partial_75', 'CAPA-Fi', 'macro_f1', '74.1')}}}",
+        f"\\newcommand{{\\pSevSrcAcc}}{{{_val(table_1_data, 'partial_75', 'Source-only', 'slot_wise_accuracy')}}}  "
+        f"\\newcommand{{\\pSevSrcMae}}{{{_val(table_1_data, 'partial_75', 'Source-only', 'occupancy_mae')}}}  "
+        f"\\newcommand{{\\pSevSrcF}}{{{_val(table_1_data, 'partial_75', 'Source-only', 'macro_f1')}}}",
+        f"\\newcommand{{\\pSevCapaAcc}}{{{_val(table_1_data, 'partial_75', 'CAPA-Fi', 'slot_wise_accuracy')}}}  "
+        f"\\newcommand{{\\pSevCapaMae}}{{{_val(table_1_data, 'partial_75', 'CAPA-Fi', 'occupancy_mae')}}}  "
+        f"\\newcommand{{\\pSevCapaF}}{{{_val(table_1_data, 'partial_75', 'CAPA-Fi', 'macro_f1')}}}",
         "",
         "% Partial-50",
-        f"\\newcommand{{\\pFifSrcAcc}}{{{_val('partial_50', 'Source-Only', 'slot_wise_accuracy', '87.2')}}}  "
-        f"\\newcommand{{\\pFifSrcMae}}{{{_val('partial_50', 'Source-Only', 'occupancy_mae', '0.73')}}}  "
-        f"\\newcommand{{\\pFifSrcF}}{{{_val('partial_50', 'Source-Only', 'macro_f1', '22.6')}}}",
-
-        "% MU-SHOT-Fi not evaluated under partial protocols (--)",
-        f"\\newcommand{{\\pFifShotAcc}}{{--}} "
-        f"\\newcommand{{\\pFifShotMae}}{{--}} "
-        f"\\newcommand{{\\pFifShotF}}{{--}}",
-
-        f"\\newcommand{{\\pFifCapaAcc}}{{{_val('partial_50', 'CAPA-Fi', 'slot_wise_accuracy', '76.2')}}}  "
-        f"\\newcommand{{\\pFifCapaMae}}{{{_val('partial_50', 'CAPA-Fi', 'occupancy_mae', '0.43')}}}  "
-        f"\\newcommand{{\\pFifCapaF}}{{{_val('partial_50', 'CAPA-Fi', 'macro_f1', '72.8')}}}",
+        f"\\newcommand{{\\pFifSrcAcc}}{{{_val(table_1_data, 'partial_50', 'Source-only', 'slot_wise_accuracy')}}}  "
+        f"\\newcommand{{\\pFifSrcMae}}{{{_val(table_1_data, 'partial_50', 'Source-only', 'occupancy_mae')}}}  "
+        f"\\newcommand{{\\pFifSrcF}}{{{_val(table_1_data, 'partial_50', 'Source-only', 'macro_f1')}}}",
+        f"\\newcommand{{\\pFifCapaAcc}}{{{_val(table_1_data, 'partial_50', 'CAPA-Fi', 'slot_wise_accuracy')}}}  "
+        f"\\newcommand{{\\pFifCapaMae}}{{{_val(table_1_data, 'partial_50', 'CAPA-Fi', 'occupancy_mae')}}}  "
+        f"\\newcommand{{\\pFifCapaF}}{{{_val(table_1_data, 'partial_50', 'CAPA-Fi', 'macro_f1')}}}",
         "",
         "% ============================================================",
-        "% TABLE 5.2: ABLATION STUDY MACROS",
+        "% TABLE 2: MU-SHOT-FI BASELINE COMPARISON",
         "% ============================================================",
-        "% Ablation A: Source-Only vs CAPA-Fi",
-        r"\newcommand{\ablASrcClosed}{--}  \newcommand{\ablACapaClosed}{--}",
-        r"\newcommand{\ablASrcP75}{--}     \newcommand{\ablACapaP75}{--}",
-        r"\newcommand{\ablASrcP50}{--}     \newcommand{\ablACapaP50}{--}",
+        f"\\newcommand{{\\clShotAcc}}{{{_val(table_2_data, 'closed_set', 'MU-SHOT-Fi (Baseline)', 'slot_wise_accuracy')}}}  "
+        f"\\newcommand{{\\clShotMae}}{{{_val(table_2_data, 'closed_set', 'MU-SHOT-Fi (Baseline)', 'occupancy_mae')}}}  "
+        f"\\newcommand{{\\clShotF}}{{{_val(table_2_data, 'closed_set', 'MU-SHOT-Fi (Baseline)', 'macro_f1')}}}",
+        f"\\newcommand{{\\pSevShotAcc}}{{{_val(table_2_data, 'partial_75', 'MU-SHOT-Fi (Baseline)', 'slot_wise_accuracy')}}}  "
+        f"\\newcommand{{\\pSevShotMae}}{{{_val(table_2_data, 'partial_75', 'MU-SHOT-Fi (Baseline)', 'occupancy_mae')}}}  "
+        f"\\newcommand{{\\pSevShotF}}{{{_val(table_2_data, 'partial_75', 'MU-SHOT-Fi (Baseline)', 'macro_f1')}}}",
+        f"\\newcommand{{\\pFifShotAcc}}{{{_val(table_2_data, 'partial_50', 'MU-SHOT-Fi (Baseline)', 'slot_wise_accuracy')}}}  "
+        f"\\newcommand{{\\pFifShotMae}}{{{_val(table_2_data, 'partial_50', 'MU-SHOT-Fi (Baseline)', 'occupancy_mae')}}}  "
+        f"\\newcommand{{\\pFifShotF}}{{{_val(table_2_data, 'partial_50', 'MU-SHOT-Fi (Baseline)', 'macro_f1')}}}",
         "",
-        "% Ablation B: MU-SHOT-Fi vs CAPA-Fi",
-        r"\newcommand{\ablBShotClosed}{55.3}  \newcommand{\ablBCapaClosed}{--}",
-        r"\newcommand{\ablBShotP75}{--}       \newcommand{\ablBCapaP75}{--}",
-        r"\newcommand{\ablBShotP50}{--}       \newcommand{\ablBCapaP50}{--}",
-        "",
-        "% Ablation D: Component ablation (fill in when experiments run)",
-        r"\newcommand{\ablDNoCatFilter}{--}  \newcommand{\ablDNoOccWt}{--}  \newcommand{\ablDNoRotSSL}{--}  \newcommand{\ablDFull}{--}",
+        "% ============================================================",
+        "% TABLE 3: CROSS-DATASET GENERALIZATION",
+        "% ============================================================",
+        f"\\newcommand{{\\extEhunamSrcAcc}}{{{_val(table_3_data, 'EHUNAM', 'Source-only', 'slot_wise_accuracy')}}}  "
+        f"\\newcommand{{\\extEhunamCapaAcc}}{{{_val(table_3_data, 'EHUNAM', 'CAPA-Fi', 'slot_wise_accuracy')}}}",
+        f"\\newcommand{{\\extBfiSrcAcc}}{{{_val(table_3_data, 'CSI-BFI-HAR', 'Source-only', 'slot_wise_accuracy')}}}  "
+        f"\\newcommand{{\\extBfiCapaAcc}}{{{_val(table_3_data, 'CSI-BFI-HAR', 'CAPA-Fi', 'slot_wise_accuracy')}}}",
     ]
 
     content = "\n".join(lines)
@@ -884,10 +655,6 @@ def export_latex_variable_definitions(
     return content
 
 
-export_latex_protocol_table = export_latex_table_5_1
-export_latex_ablation_table = lambda recs, proto="partial_50", save_path="results/ablation_table.tex": export_latex_table_5_2(save_path=save_path)
-
-
 def export_latex_table(
     benchmark_results: Dict[str, Any],
     save_path: str = "results/benchmark_table.tex",
@@ -896,7 +663,7 @@ def export_latex_table(
     Backwards-compatible LaTeX comparison table exporter.
     """
     if any(k in benchmark_results for k in ["closed_set", "partial_75", "partial_50"]):
-        return export_latex_table_5_1(benchmark_results, save_path=save_path)
+        return export_latex_table_1_wimans(benchmark_results, save_path=save_path)
 
     lines = [
         r"\begin{table}[htbp]",
@@ -1205,25 +972,27 @@ def prepare_evaluation_data(
     else:
         valid_classes = [1, 2, 3, 4, 5, 6]  # closed_set
 
-    splits_csv = Path("splits/target_split.csv")
     raw_dir = Path("data/raw/WiMANS")
     proc_dir = Path("data/processed/WiMANS")
-    chosen_dir = proc_dir if (proc_dir.exists() and len(list(proc_dir.glob("*.npy"))) > 0) else raw_dir
+    chosen_dir = proc_dir if _has_npy_files(proc_dir) else raw_dir
 
-    real_data_available = splits_csv.exists() and chosen_dir.exists() and len(list(chosen_dir.glob("*.npy"))) > 0
+    real_data_available = _has_npy_files(chosen_dir)
 
     if real_data_available:
         try:
-            raw_df = pd.read_csv(splits_csv)
-            filtered_df = filter_mapped_activities(raw_df)
+            filtered_df = build_wimans_target_df(
+                raw_data_dir=chosen_dir,
+                target_env="meeting_room",
+                target_band="2.4GHz",
+                num_slots=6,
+            )
             _, test_df = split_by_session(filtered_df, val_ratio=0.30, seed=42)
-            test_sessions = test_df["label"].astype(str).str.split("_").str[1].nunique()
+            test_sessions = test_df["label"].astype(str).map(_extract_session_id).nunique()
             logger.info(
                 f"Held-out target_test split ({protocol}): {len(test_df)} rows across {test_sessions} sessions "
-                f"(filtered {len(raw_df) - len(filtered_df)} unmapped rows)"
+                f"(from {len(filtered_df)} valid target rows)"
             )
             ds = MultiUserCSIDatasetWithPreprocessing(
-                annotation_file=str(splits_csv),
                 annotations_df=test_df,
                 data_dir=str(chosen_dir),
                 fixed_length=3000,
@@ -1331,153 +1100,87 @@ def evaluate_model_on_data(
     return metrics, matched_preds, matched_targets
 
 
-def _metrics_to_abl(m: Optional[Dict[str, float]]) -> Dict[str, Optional[float]]:
+def _evaluate_external_dataset(
+    dataset_name: str,
+    dataset_dir: Optional[str],
+    loader_fn,
+    source_model: HARModel,
+    source_loaded: bool,
+    adapted_model: HARModel,
+    adapted_loaded: bool,
+    num_eval_samples: int,
+) -> Dict[str, Optional[Dict[str, Any]]]:
     """
-    Converts an evaluate_model_on_data metrics dict to the Ablation table slot format.
-    slot_acc and macro_f1 are stored as raw 0-1 floats in the eval dict; we convert to percent here.
-    occ_mae stays as-is.
+    Evaluate Source-only and CAPA-Fi on an external dataset directory without synthetic fallback.
+    Returns None metrics ('--') when directory is unset, missing, or contains no valid .npy files.
     """
-    if not m:
-        return {"slot_acc": None, "occ_mae": None, "macro_f1": None}
+    empty_entry = {"Source-only": _empty_metrics(), "CAPA-Fi": _empty_metrics()}
+    if not dataset_dir:
+        logger.warning(f"[{dataset_name}] Directory not provided; recording '--' in Table 3.")
+        return empty_entry
 
-    def _pct(v):
-        if v is None:
-            return None
-        fv = float(v)
-        return round(fv * 100.0 if fv <= 1.0 else fv, 1)
+    root = Path(dataset_dir)
+    if not _has_npy_files(root):
+        logger.warning(f"[{dataset_name}] No .npy files found under '{root}'; recording '--' in Table 3.")
+        return empty_entry
+
+    try:
+        ds = loader_fn(root)
+    except Exception as exc:
+        logger.warning(f"[{dataset_name}] Could not load dataset from '{root}' ({exc}); recording '--' in Table 3.")
+        return empty_entry
+
+    if num_eval_samples > 0 and len(ds) > num_eval_samples:
+        ds = torch.utils.data.Subset(ds, list(range(num_eval_samples)))
+    ext_loader = DataLoader(ds, batch_size=min(32, max(1, len(ds))), shuffle=False)
+
+    src_metrics = (
+        evaluate_model_on_data(source_model, ext_loader, is_dataloader=True, valid_classes=None)[0]
+        if source_loaded
+        else _empty_metrics()
+    )
+    if not source_loaded:
+        logger.warning(f"[{dataset_name}] Source checkpoint missing; recording '--' for Source-only.")
+
+    capa_metrics = (
+        evaluate_model_on_data(adapted_model, ext_loader, is_dataloader=True, valid_classes=None)[0]
+        if adapted_loaded
+        else _empty_metrics()
+    )
+    if not adapted_loaded:
+        logger.warning(f"[{dataset_name}] Adapted checkpoint missing; recording '--' for CAPA-Fi.")
+
+    return {"Source-only": src_metrics, "CAPA-Fi": capa_metrics}
+
+
+def _resolve_mushotfi_closed_set(
+    config: Optional[Dict[str, Any]],
+    mushotfi_slot_acc: Optional[float],
+    mushotfi_occ_mae: Optional[float],
+    mushotfi_macro_f1: Optional[float],
+) -> Dict[str, Optional[float]]:
+    """Resolve optional MU-SHOT-Fi closed-set metrics from CLI args or config (default None -> '--')."""
+    eval_cfg = (config or {}).get("evaluation", {})
+    cfg_mu = eval_cfg.get("mushotfi", {}) if isinstance(eval_cfg, dict) else {}
+
+    slot_acc = mushotfi_slot_acc if mushotfi_slot_acc is not None else cfg_mu.get("slot_wise_accuracy", cfg_mu.get("slot_acc"))
+    occ_mae = mushotfi_occ_mae if mushotfi_occ_mae is not None else cfg_mu.get("occupancy_mae", cfg_mu.get("occ_mae"))
+    macro_f1 = mushotfi_macro_f1 if mushotfi_macro_f1 is not None else cfg_mu.get("macro_f1")
 
     return {
-        "slot_acc": _pct(m.get("slot_wise_accuracy")),
-        "occ_mae": round(float(m["occupancy_mae"]), 2) if m.get("occupancy_mae") is not None else None,
-        "macro_f1": _pct(m.get("macro_f1")),
+        "slot_wise_accuracy": float(slot_acc) if slot_acc is not None else None,
+        "occupancy_mae": float(occ_mae) if occ_mae is not None else None,
+        "macro_f1": float(macro_f1) if macro_f1 is not None else None,
     }
 
 
-def run_ablation_study(
-    results_by_protocol: Dict[str, Dict[str, Optional[Dict[str, Any]]]],
-    source_model: torch.nn.Module,
-    eval_data_by_protocol: Dict[str, Tuple[Any, bool, List[int]]],
-    config: Optional[Dict[str, Any]] = None,
-    run_component_ablation: bool = False,
-) -> List[Dict[str, Any]]:
-    """
-    Populates and returns TABLE_5_2_DIMENSIONS with real computed values.
-
-    Ablation groups:
-      A -- Source-Only (no adaptation) vs. CAPA-Fi (full adaptation) -- values come
-           directly from results_by_protocol which is already computed in run_benchmark.
-      B -- MU-SHOT-Fi published closed-set values (Radwan & Tabassum, IEEE IoTJ 2026)
-           vs. CAPA-Fi from results_by_protocol. Partial rows stay '--'.
-      C -- Protocol robustness row: CAPA-Fi Closed-Set column filled from results_by_protocol.
-      D -- Component ablation: re-runs adaptation with one component disabled at a time
-           for each protocol, then evaluates (only if run_component_ablation=True).
-    """
-    import copy
-
-    cfg = config or {}
-
-    def _proto_triple(proto: str, method_short: str) -> Dict[str, Optional[float]]:
-        """Extracts slot_acc/occ_mae/macro_f1 from results_by_protocol for a given method."""
-        proto_data = results_by_protocol.get(proto, {})
-        m = proto_data.get(method_short) or proto_data.get(method_short + " (No Adaptation)") or {}
-        return _metrics_to_abl(m)
-
-    # ---- Ablation A: Source-Only vs. CAPA-Fi full adaptation ----
-    TABLE_5_2_DIMENSIONS[0]["closed_set"] = _proto_triple("closed_set", "Source-Only")
-    TABLE_5_2_DIMENSIONS[0]["partial_75"] = _proto_triple("partial_75", "Source-Only")
-    TABLE_5_2_DIMENSIONS[0]["partial_50"] = _proto_triple("partial_50", "Source-Only")
-
-    TABLE_5_2_DIMENSIONS[1]["closed_set"] = _proto_triple("closed_set", "CAPA-Fi")
-    TABLE_5_2_DIMENSIONS[1]["partial_75"] = _proto_triple("partial_75", "CAPA-Fi")
-    TABLE_5_2_DIMENSIONS[1]["partial_50"] = _proto_triple("partial_50", "CAPA-Fi")
-
-    # ---- Ablation B: MU-SHOT-Fi vs. CAPA-Fi ----
-    # Published MU-SHOT-Fi closed-set values; partial protocols: '--' (not evaluated by paper)
-    TABLE_5_2_DIMENSIONS[2]["closed_set"] = {"slot_acc": 55.3, "occ_mae": 1.60, "macro_f1": 17.1}
-    TABLE_5_2_DIMENSIONS[2]["partial_75"] = {"slot_acc": None, "occ_mae": None, "macro_f1": None}
-    TABLE_5_2_DIMENSIONS[2]["partial_50"] = {"slot_acc": None, "occ_mae": None, "macro_f1": None}
-
-    TABLE_5_2_DIMENSIONS[3]["closed_set"] = _proto_triple("closed_set", "CAPA-Fi")
-    TABLE_5_2_DIMENSIONS[3]["partial_75"] = _proto_triple("partial_75", "CAPA-Fi")
-    TABLE_5_2_DIMENSIONS[3]["partial_50"] = _proto_triple("partial_50", "CAPA-Fi")
-
-    # ---- Ablation C: Protocol robustness (CAPA-Fi across protocol columns) ----
-    TABLE_5_2_DIMENSIONS[4]["closed_set"] = _proto_triple("closed_set", "CAPA-Fi")
-    TABLE_5_2_DIMENSIONS[4]["partial_75"] = _proto_triple("partial_75", "CAPA-Fi")
-    TABLE_5_2_DIMENSIONS[4]["partial_50"] = _proto_triple("partial_50", "CAPA-Fi")
-
-    # If component ablation is not requested, ensure Ablation D rows are set to None and return
-    if not run_component_ablation:
-        for rec in TABLE_5_2_DIMENSIONS:
-            if rec.get("ablation") == "D":
-                for proto in ["closed_set", "partial_75", "partial_50"]:
-                    rec[proto] = {"slot_acc": None, "occ_mae": None, "macro_f1": None}
-        return TABLE_5_2_DIMENSIONS
-
-    # ---- Ablation D: Component ablation via re-adaptation ----
-    # Each component is disabled one at a time; we re-run adaptation and evaluate.
-    component_configs = [
-        # (record_index, description, config_overrides)
-        (5, "w/o Category Filtering (gamma_k)",  {"enable_category_filtering": False, "enable_occupancy_weighting": True,  "enable_rotation_loss": True}),
-        (6, "w/o Occupancy Weighting (p_occ)",   {"enable_category_filtering": True,  "enable_occupancy_weighting": False, "enable_rotation_loss": True}),
-        (7, "w/o Rotation SSL (h_psi)",           {"enable_category_filtering": True,  "enable_occupancy_weighting": True,  "enable_rotation_loss": False}),
-        (8, "CAPA-Fi (Full - All Components)",    {"enable_category_filtering": True,  "enable_occupancy_weighting": True,  "enable_rotation_loss": True}),
-    ]
-
-    for rec_idx, _desc, comp_overrides in component_configs:
-        proto_results: Dict[str, Dict[str, Optional[float]]] = {}
-        for proto, (eval_data, is_loader, valid_classes) in eval_data_by_protocol.items():
-            try:
-                # Build ablation config
-                abl_cfg = dict(cfg)
-                abl_cfg.update(comp_overrides)
-                abl_cfg.setdefault("epochs", 10)           # fewer epochs for ablation speed
-                abl_cfg.setdefault("learning_rate_backbone", 5e-6)
-                abl_cfg.setdefault("lambda_div", 0.05)
-                abl_cfg.setdefault("tau_thresh", 0.08)
-
-                # Deep-copy source model so adaptation doesn't mutate the original
-                abl_model = copy.deepcopy(source_model)
-
-                # Build a small unlabeled DataLoader from eval_data for quick adaptation
-                if is_loader:
-                    adapt_loader = eval_data
-                else:
-                    x_abl, _ = eval_data
-                    abl_ds = torch.utils.data.TensorDataset(x_abl)
-                    adapt_loader = DataLoader(abl_ds, batch_size=16, shuffle=True)
-
-                # Run quick adaptation
-                trainer = TargetAdaptationTrainer(abl_model, abl_cfg)
-                trainer.adapt(adapt_loader, epochs=abl_cfg["epochs"], verbose=False)
-
-                # Evaluate adapted model
-                metrics, _, _ = evaluate_model_on_data(
-                    trainer.model, eval_data, is_loader, valid_classes=valid_classes
-                )
-                proto_results[proto] = _metrics_to_abl(metrics)
-            except Exception as exc:
-                logger.warning(f"Ablation D [{_desc}] proto={proto} failed: {exc}")
-                proto_results[proto] = {"slot_acc": None, "occ_mae": None, "macro_f1": None}
-
-        TABLE_5_2_DIMENSIONS[rec_idx]["closed_set"] = proto_results.get("closed_set", {"slot_acc": None, "occ_mae": None, "macro_f1": None})
-        TABLE_5_2_DIMENSIONS[rec_idx]["partial_75"] = proto_results.get("partial_75", {"slot_acc": None, "occ_mae": None, "macro_f1": None})
-        TABLE_5_2_DIMENSIONS[rec_idx]["partial_50"] = proto_results.get("partial_50", {"slot_acc": None, "occ_mae": None, "macro_f1": None})
-
-    return TABLE_5_2_DIMENSIONS
-
-
-def load_or_run_ablation(
-    protocol: str = "partial_50",
-    capa_metrics: Optional[Dict[str, float]] = None,
-    eval_data: Optional[Any] = None,
-    is_dataloader: bool = False,
-    run_ablation: bool = False,
-) -> List[Dict[str, Any]]:
-    """
-    Backwards-compatible stub.  Real ablation population is now in run_ablation_study().
-    """
-    return TABLE_5_2_DIMENSIONS
+def _mushotfi_na_metrics() -> Dict[str, str]:
+    """Return N/A cells for partial protocols not evaluated by MU-SHOT-Fi."""
+    return {
+        "slot_wise_accuracy": "N/A",
+        "occupancy_mae": "N/A",
+        "macro_f1": "N/A",
+    }
 
 
 def run_benchmark(
@@ -1487,68 +1190,92 @@ def run_benchmark(
     model_checkpoint: Optional[str] = None,
     source_checkpoint: Optional[str] = None,
     num_eval_samples: int = 64,
-    run_ablation: bool = False,
     export_latex: bool = False,
-) -> Dict[str, float]:
+    mushotfi_slot_acc: Optional[float] = None,
+    mushotfi_occ_mae: Optional[float] = None,
+    mushotfi_macro_f1: Optional[float] = None,
+    ehunam_dir: Optional[str] = None,
+    csibfi_dir: Optional[str] = None,
+) -> Dict[str, Any]:
     """
-    Executes benchmark evaluation on target data.
-    Produces:
-      1. Table 5.1: Overall Performance under Closed-Set and Partial Domain Shift Protocols
-      2. Table 5.2: Cross-Domain Shift Dimension Ablation Study (Partial-50 Setup)
-      3. Consolidated visual benchmark plots in results/
-      4. LaTeX .tex tables and preamble variable definitions (if export_latex=True)
+    Execute benchmark evaluation on real evaluated models and produce:
+      1. Table 1 — WiMANS Standalone (Source-only vs. CAPA-Fi)
+      2. Table 2 — Baseline Comparison vs. MU-SHOT-Fi (WiMANS Cross-Room)
+      3. Table 3 — Cross-Dataset Generalization (WiMANS Target, EHUNAM, CSI-BFI-HAR)
+      4. Consolidated visual plots and JSON summary in results/
+      5. LaTeX tables & variable macros (when export_latex=True)
     """
     logger.info(f"Running CAPA-Fi benchmark (Protocol: {protocol}, All-Protocols: {all_protocols})")
+
+    cfg = config or {}
+    eval_cfg = cfg.get("evaluation", {}) if isinstance(cfg, dict) else {}
+    data_cfg = cfg.get("data", {}) if isinstance(cfg, dict) else {}
 
     src_ckpt = source_checkpoint or "checkpoints/source_model.pt"
     adapted_ckpt = model_checkpoint or "checkpoints/adapted_model.pt"
 
     protocols_to_run = ["closed_set", "partial_75", "partial_50"] if all_protocols else [protocol]
-    results_by_protocol: Dict[str, Dict[str, Optional[Dict[str, Any]]]] = {}
-    eval_data_by_protocol: Dict[str, Tuple[Any, bool, List[int]]] = {}  # for ablation D re-adaptation
+    table_1_wimans: Dict[str, Dict[str, Optional[Dict[str, Any]]]] = {
+        k: {"Source-only": _empty_metrics(), "CAPA-Fi": _empty_metrics()}
+        for k, _ in _PROTOCOL_ROWS
+    }
+    table_2_mushotfi: Dict[str, Dict[str, Optional[Dict[str, Any]]]] = {
+        "closed_set": {
+            "MU-SHOT-Fi (Baseline)": _resolve_mushotfi_closed_set(
+                cfg, mushotfi_slot_acc, mushotfi_occ_mae, mushotfi_macro_f1
+            ),
+            "CAPA-Fi": _empty_metrics(),
+        },
+        "partial_75": {
+            "MU-SHOT-Fi (Baseline)": _mushotfi_na_metrics(),
+            "CAPA-Fi": _empty_metrics(),
+        },
+        "partial_50": {
+            "MU-SHOT-Fi (Baseline)": _mushotfi_na_metrics(),
+            "CAPA-Fi": _empty_metrics(),
+        },
+    }
 
-    primary_capa_metrics: Dict[str, float] = {}
+    primary_capa_metrics: Dict[str, Any] = _empty_metrics()
     primary_matched_preds = None
     primary_matched_targets = None
     primary_comparisons: Dict[str, Dict[str, Any]] = {}
 
-    # Load models
+    # Load models (no fabricated fallback if missing)
     source_model, source_loaded = load_har_model(src_ckpt)
     adapted_model, adapted_loaded = load_har_model(adapted_ckpt)
+    if not source_loaded:
+        logger.warning(f"Source checkpoint '{src_ckpt}' missing or unreadable; Source-only cells will show '--'.")
+    if not adapted_loaded:
+        logger.warning(f"Adapted checkpoint '{adapted_ckpt}' missing or unreadable; CAPA-Fi cells will show '--'.")
 
     for p in protocols_to_run:
         eval_data, is_loader, valid_classes = prepare_evaluation_data(
             protocol=p, num_eval_samples=num_eval_samples
         )
 
-        ref_proto = TABLE_5_1_REFERENCE.get(p, TABLE_5_1_REFERENCE["partial_75"])
-
         # 1. Source-only evaluation
         if source_loaded:
-            src_metrics, _, _ = evaluate_model_on_data(source_model, eval_data, is_loader, valid_classes=valid_classes)
+            src_metrics, src_preds, src_targets = evaluate_model_on_data(
+                source_model, eval_data, is_loader, valid_classes=valid_classes
+            )
         else:
-            logger.info(f"[{p}] source_model.pt not found; using reference record.")
-            src_metrics = dict(ref_proto["Source-Only (No Adaptation)"])
+            src_metrics, src_preds, src_targets = _empty_metrics(), None, None
 
-        # 2. MU-SHOT-Fi baseline
-        mu_shot_metrics = dict(ref_proto["MU-SHOT-Fi (Baseline)"])
-
-        # 3. CAPA-Fi evaluation
+        # 2. CAPA-Fi evaluation
         if adapted_loaded:
-            capa_metrics, preds, targets = evaluate_model_on_data(adapted_model, eval_data, is_loader, valid_classes=valid_classes)
+            capa_metrics, preds, targets = evaluate_model_on_data(
+                adapted_model, eval_data, is_loader, valid_classes=valid_classes
+            )
         else:
-            capa_metrics, preds, targets = evaluate_model_on_data(adapted_model, eval_data, is_loader, valid_classes=valid_classes)
+            capa_metrics = _empty_metrics()
+            preds, targets = src_preds, src_targets
 
-        results_by_protocol[p] = {
-            "Source-Only": src_metrics,
-            "Source-Only (No Adaptation)": src_metrics,
-            "MU-SHOT-Fi": mu_shot_metrics,
-            "MU-SHOT-Fi (Baseline)": mu_shot_metrics,
+        table_1_wimans[p] = {
+            "Source-only": src_metrics,
             "CAPA-Fi": capa_metrics,
-            "CAPA-Fi (Proposed)": capa_metrics,
         }
-        # Track raw (eval_data, is_loader, valid_classes) for ablation D re-adaptation
-        eval_data_by_protocol[p] = (eval_data, is_loader, valid_classes)
+        table_2_mushotfi[p]["CAPA-Fi"] = capa_metrics
 
         if p == protocol or primary_matched_preds is None:
             primary_capa_metrics = capa_metrics
@@ -1556,42 +1283,62 @@ def run_benchmark(
             primary_matched_targets = targets
             primary_comparisons = {
                 "Source-Only": src_metrics,
-                "MU-SHOT-Fi (Baseline)": mu_shot_metrics,
+                "MU-SHOT-Fi (Baseline)": table_2_mushotfi[p]["MU-SHOT-Fi (Baseline)"],
                 "CAPA-Fi (Proposed)": capa_metrics,
             }
 
-    # Format and print Table 5.1: Overall Performance
-    terminal_table_1 = format_table_5_1(results_by_protocol)
-    print(terminal_table_1)
+    # Table 3 — Cross-Dataset Generalization
+    wimans_target_key = "closed_set" if "closed_set" in protocols_to_run else protocol
+    resolved_ehunam_dir = ehunam_dir or eval_cfg.get("ehunam_dir") or data_cfg.get("ehunam_dir")
+    resolved_csibfi_dir = csibfi_dir or eval_cfg.get("csibfi_dir") or data_cfg.get("csibfi_dir")
 
-    # Populate and print Table 5.2: Ablation Study
-    if run_ablation:
-        logger.info("Running component ablation study (Abl D)... this re-adapts the model.")
-    run_ablation_study(
-        results_by_protocol=results_by_protocol,
-        source_model=source_model,
-        eval_data_by_protocol=eval_data_by_protocol,
-        config=config or {},
-        run_component_ablation=run_ablation,
-    )
+    table_3_external: Dict[str, Dict[str, Optional[Dict[str, Any]]]] = {
+        "WiMANS (Target)": {
+            "Source-only": table_1_wimans[wimans_target_key]["Source-only"],
+            "CAPA-Fi": table_1_wimans[wimans_target_key]["CAPA-Fi"],
+        },
+        "EHUNAM": _evaluate_external_dataset(
+            dataset_name="EHUNAM",
+            dataset_dir=resolved_ehunam_dir,
+            loader_fn=ExternalCSIDataset.from_ehunam,
+            source_model=source_model,
+            source_loaded=source_loaded,
+            adapted_model=adapted_model,
+            adapted_loaded=adapted_loaded,
+            num_eval_samples=num_eval_samples,
+        ),
+        "CSI-BFI-HAR": _evaluate_external_dataset(
+            dataset_name="CSI-BFI-HAR",
+            dataset_dir=resolved_csibfi_dir,
+            loader_fn=ExternalCSIDataset.from_csi_bfi_har,
+            source_model=source_model,
+            source_loaded=source_loaded,
+            adapted_model=adapted_model,
+            adapted_loaded=adapted_loaded,
+            num_eval_samples=num_eval_samples,
+        ),
+    }
 
-    terminal_table_2 = format_table_5_2()
-    print(terminal_table_2)
+    # Print all three terminal tables
+    print(format_table_1_wimans(table_1_wimans))
+    print(format_table_2_mushotfi(table_2_mushotfi))
+    print(format_table_3_external(table_3_external))
 
-    # Export metrics JSON
+    # Export metrics JSON (strictly real evaluated data, no ablation payload)
     results_path = f"results/benchmark_{protocol}.json"
     Path(results_path).parent.mkdir(parents=True, exist_ok=True)
     with open(results_path, "w", encoding="utf-8") as f:
         export_payload = {
             "protocol": protocol,
-            "comparison": results_by_protocol.get(protocol, {}),
-            "table_5_1": results_by_protocol,
-            "table_5_2_shift_ablation": TABLE_5_2_DIMENSIONS,
+            "comparison": primary_comparisons,
+            "table_1_wimans": table_1_wimans,
+            "table_2_mushotfi_comparison": table_2_mushotfi,
+            "table_3_external_datasets": table_3_external,
             "capa_fi_metrics": primary_capa_metrics,
         }
         json.dump(export_payload, f, indent=2)
 
-    # Export consolidated PNG visualizations
+    # Export consolidated PNG visualizations when predictions are available
     benchmark_plot_path = f"results/benchmark_{protocol}.png"
     if primary_matched_targets is not None and primary_matched_preds is not None:
         plot_benchmark_summary(
@@ -1612,18 +1359,15 @@ def run_benchmark(
 
     # Export LaTeX tables and variable definitions if requested
     if export_latex:
-        tex_5_1_path = "results/benchmark_table_5_1.tex"
-        export_latex_table_5_1(results_by_protocol, save_path=tex_5_1_path)
-
-        tex_5_2_path = "results/benchmark_table_5_2.tex"
-        export_latex_table_5_2(save_path=tex_5_2_path)
-
-        tex_vars_path = "results/benchmark_variables.tex"
-        export_latex_variable_definitions(results_by_protocol, save_path=tex_vars_path)
-
-        # Backwards compatibility filenames
-        export_latex_table_5_1(results_by_protocol, save_path=f"results/benchmark_table_{protocol}.tex")
-        export_latex_table_5_2(save_path=f"results/ablation_table_{protocol}.tex")
+        export_latex_table_1_wimans(table_1_wimans, save_path="results/table_1_wimans.tex")
+        export_latex_table_2_mushotfi(table_2_mushotfi, save_path="results/table_2_mushotfi_comparison.tex")
+        export_latex_table_3_external(table_3_external, save_path="results/table_3_external_datasets.tex")
+        export_latex_variable_definitions(
+            table_1_data=table_1_wimans,
+            table_2_data=table_2_mushotfi,
+            table_3_data=table_3_external,
+            save_path="results/benchmark_variables.tex",
+        )
 
     return primary_capa_metrics
 
@@ -1649,7 +1393,7 @@ def main():
         "--all-protocols",
         action="store_true",
         default=False,
-        help="Evaluate and display comparison table across all three protocols (closed_set, partial_75, partial_50)",
+        help="Evaluate and display tables across all three protocols (closed_set, partial_75, partial_50)",
     )
     parser.add_argument(
         "--checkpoint",
@@ -1670,31 +1414,61 @@ def main():
         help="Number of evaluation samples",
     )
     parser.add_argument(
-        "--run-ablation",
-        action="store_true",
-        default=False,
-        help=(
-            "Run the full Ablation D component sweep (re-adapts model with each component disabled). "
-            "Ablations A, B, C are always filled from the main evaluation run. "
-            "Ablation D requires --run-ablation and adds ~10 epochs x 3 protocols x 4 configs of compute."
-        ),
+        "--mushotfi-slot-acc",
+        type=float,
+        default=None,
+        help="Published closed-set MU-SHOT-Fi Slot Accuracy (from Radwan & Tabassum, IEEE IoTJ 2026)",
+    )
+    parser.add_argument(
+        "--mushotfi-occ-mae",
+        type=float,
+        default=None,
+        help="Published closed-set MU-SHOT-Fi Occupancy MAE (from Radwan & Tabassum, IEEE IoTJ 2026)",
+    )
+    parser.add_argument(
+        "--mushotfi-macro-f1",
+        type=float,
+        default=None,
+        help="Published closed-set MU-SHOT-Fi Macro-F1 (from Radwan & Tabassum, IEEE IoTJ 2026)",
+    )
+    parser.add_argument(
+        "--ehunam-dir",
+        type=str,
+        default=None,
+        help="Optional root directory for EHUNAM external dataset (.npy files)",
+    )
+    parser.add_argument(
+        "--csibfi-dir",
+        type=str,
+        default=None,
+        help="Optional root directory for CSI-BFI-HAR external dataset (.npy files)",
     )
     parser.add_argument(
         "--export-latex",
         action="store_true",
         default=False,
-        help="Export comparison and ablation tables as .tex LaTeX files",
+        help="Export Table 1, Table 2, Table 3, and benchmark_variables.tex to results/",
     )
     args = parser.parse_args()
 
+    cfg: Dict[str, Any] = {}
+    if args.config and os.path.isfile(args.config):
+        with open(args.config, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+
     run_benchmark(
+        config=cfg,
         protocol=args.protocol,
         all_protocols=args.all_protocols,
         model_checkpoint=args.checkpoint,
         source_checkpoint=args.source_checkpoint,
         num_eval_samples=args.samples,
-        run_ablation=args.run_ablation,
         export_latex=args.export_latex,
+        mushotfi_slot_acc=args.mushotfi_slot_acc,
+        mushotfi_occ_mae=args.mushotfi_occ_mae,
+        mushotfi_macro_f1=args.mushotfi_macro_f1,
+        ehunam_dir=args.ehunam_dir,
+        csibfi_dir=args.csibfi_dir,
     )
 
 

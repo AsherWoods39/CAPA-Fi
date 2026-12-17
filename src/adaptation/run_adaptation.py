@@ -4,7 +4,7 @@ CAPA-Fi: Target Adaptation Engine Runner & Verification Pipeline
 Executes:
 1. Ingestion of configs/default_config.yaml
 2. Ingestion of source model checkpoint (checkpoints/source_model.pt) or architectural fallback
-3. Loading of target dataset (splits/target_split.csv or synthetic CSI streaming fallback)
+3. Loading of target dataset directly from WiMANS annotation.csv (or synthetic CSI fallback)
 4. Full multi-epoch adaptation loop using CAPAFiAdaptationEngine
 5. Verification of frozen classifier bitwise invariant
 6. Persistence of adapted checkpoint (checkpoints/adapted_model.pt) and telemetry (results/adaptation_history.json)
@@ -15,7 +15,6 @@ import os
 import sys
 from pathlib import Path
 import json
-import pandas as pd
 import yaml
 import torch
 from torch.utils.data import DataLoader, TensorDataset
@@ -26,10 +25,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.adaptation.trainer import TargetAdaptationTrainer, CAPAFiAdaptationEngine
-from src.adaptation.mock_inputs import MockHARModel
 from src.dataset import (
     MultiUserCSIDatasetWithPreprocessing,
-    filter_mapped_activities,
+    _extract_session_id,
+    _has_npy_files,
+    build_wimans_target_df,
     split_by_session,
 )
 from src.models.har_model import HARModel
@@ -68,6 +68,8 @@ def load_full_config(config_path: Path) -> dict:
         if system_cfg.get("num_workers") is not None
         else default_workers
     )
+    merged["target_env"] = adapt_cfg.get("target_env", "meeting_room")
+    merged["target_band"] = adapt_cfg.get("target_band", "2.4GHz")
     merged["raw_config"] = cfg
     
     return merged
@@ -75,46 +77,50 @@ def load_full_config(config_path: Path) -> dict:
 
 def get_target_dataloader(config: dict) -> DataLoader:
     """
-    Loads the 70% session-grouped target_adapt split from splits/target_split.csv
-    (filtering out unmapped activities and holding out 30% target_test sessions),
+    Loads the 70% session-grouped target_adapt split directly from WiMANS annotation.csv
+    (filtering unmapped activities and holding out 30% target_test sessions),
     falling back to synthetic streaming dataset if raw .npy files are not yet present.
     """
-    splits_csv = PROJECT_ROOT / "splits" / "target_split.csv"
     raw_dir = PROJECT_ROOT / "data" / "raw" / "WiMANS"
     proc_dir = PROJECT_ROOT / "data" / "processed" / "WiMANS"
-    chosen_dir = proc_dir if (proc_dir.exists() and len(list(proc_dir.glob("*.npy"))) > 0) else raw_dir
+    chosen_dir = proc_dir if _has_npy_files(proc_dir) else raw_dir
 
-    npy_files = list(chosen_dir.glob("*.npy")) if chosen_dir.exists() else []
-    if splits_csv.exists() and len(npy_files) > 0:
+    if _has_npy_files(chosen_dir):
         try:
-            raw_df = pd.read_csv(splits_csv)
-            filtered_df = filter_mapped_activities(raw_df)
+            filtered_df = build_wimans_target_df(
+                raw_data_dir=chosen_dir,
+                target_env=config.get("target_env", "meeting_room"),
+                target_band=config.get("target_band", "2.4GHz"),
+                num_slots=config["num_slots"],
+            )
             adapt_df, test_df = split_by_session(
                 filtered_df, val_ratio=0.30, seed=int(config.get("seed", 42))
             )
-            adapt_sessions = set(adapt_df["label"].astype(str).str.split("_").str[1])
-            test_sessions = set(test_df["label"].astype(str).str.split("_").str[1])
+            adapt_sessions = set(adapt_df["label"].astype(str).map(_extract_session_id))
+            test_sessions = set(test_df["label"].astype(str).map(_extract_session_id))
             overlap = adapt_sessions & test_sessions
             assert len(overlap) == 0, f"Session leakage detected between target_adapt and target_test: {overlap}"
             print(
-                f"[Data Engine] target_split filtered={len(filtered_df)}/{len(raw_df)} | "
-                f"target_adapt={len(adapt_df)} rows ({len(adapt_sessions)} sessions) | "
+                f"[Data Engine] WiMANS target domain (env={config.get('target_env')}, band={config.get('target_band')}): "
+                f"valid={len(filtered_df)} | target_adapt={len(adapt_df)} rows ({len(adapt_sessions)} sessions) | "
                 f"target_test held out={len(test_df)} rows ({len(test_sessions)} sessions) | "
                 f"session_overlap={len(overlap)}"
             )
 
+            num_workers = int(config.get("num_workers", 0))
+            is_kaggle = bool(os.environ.get("KAGGLE_KERNEL_RUN_TYPE")) or os.path.exists("/kaggle")
             ds = MultiUserCSIDatasetWithPreprocessing(
-                annotation_file=str(splits_csv),
-                annotations_df=adapt_df,
                 data_dir=str(chosen_dir),
+                annotations_df=adapt_df,
                 fixed_length=config["time_steps"],
                 num_slots=config["num_slots"],
                 in_channels=config["channels"],
                 subcarriers=config["subcarriers"],
+                disk_cache_dir="/tmp/capa_fi_cache" if is_kaggle else None,
+                max_ram_cache_mb=0 if num_workers > 0 else 1024,
                 auto_download=False,
                 strict=True,
             )
-            num_workers = int(config.get("num_workers", 0))
             loader = DataLoader(
                 ds,
                 batch_size=config.get("batch_size", 32),
@@ -123,7 +129,7 @@ def get_target_dataloader(config: dict) -> DataLoader:
                 pin_memory=torch.cuda.is_available(),
                 persistent_workers=(num_workers > 0),
             )
-            print(f"[Data Engine] Loaded real target_adapt DataLoader ({len(ds)} samples, {len(npy_files)} .npy files in {chosen_dir})")
+            print(f"[Data Engine] Loaded real target_adapt DataLoader ({len(ds)} samples from {chosen_dir})")
             return loader
         except Exception as e:
             print(f"[Data Engine] Real dataset fallback triggered ({e}). Using synthetic target CSI streaming.")

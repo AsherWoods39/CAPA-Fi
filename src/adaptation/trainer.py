@@ -167,10 +167,15 @@ class TargetAdaptationTrainer:
             
             # Forward passes + loss under CUDA AMP (no-op on CPU)
             with torch.amp.autocast("cuda", enabled=self.use_amp):
+                # Forward pass: original
                 logits, z = self.model(x_target)
                 rot_logits_0 = self.model.forward_rotation(z)
                 
-                _, z_180 = self.model(x_target_180)
+                # Forward pass: freq-inverted (backbone only; skip redundant classifier pass)
+                if hasattr(self.model, "backbone"):
+                    z_180 = self.model.backbone(x_target_180)
+                else:
+                    _, z_180 = self.model(x_target_180)
                 rot_logits_180 = self.model.forward_rotation(z_180)
                 
                 logits_fp32 = logits.float()

@@ -1,6 +1,6 @@
 # CAPA-Fi — Architecture, Workflow & Methodology
 
-> **CAPA-Fi** (**C**ategory-**A**ware **P**artial **A**daptation **Fi**ltering) is a source-free test-time domain adaptation system for multi-user Wi-Fi Human Activity Recognition (HAR) using CSI (Channel State Information) signals from the WiMANS benchmark dataset.
+> **CAPA-Fi** (**C**ategory-**A**ware **P**artial **A**daptation **Fi**ltering) is a source-free test-time domain adaptation system for multi-user Wi-Fi Human Activity Recognition (HAR) using CSI (Channel State Information) signals from the WiMANS benchmark and external cross-dataset evaluations (`EHUNAM`, `CSI-BFI-HAR`).
 
 ---
 
@@ -19,6 +19,7 @@
 7. [CAPA-Fi Novel Contributions](#7-capa-fi-novel-contributions)
 8. [Configuration Reference](#8-configuration-reference)
 9. [Directory Layout](#9-directory-layout)
+10. [Checkpoint-Based Execution Pipeline](#10-checkpoint-based-execution-pipeline)
 
 ---
 
@@ -26,47 +27,47 @@
 
 ### Domain Shift in Wi-Fi HAR
 
-Deploying HAR models trained in one environment (source domain — Room 1, 5 GHz) to a different environment (target domain — Room 2, 2.4 GHz) degrades performance due to:
+Deploying HAR models trained in one environment (source domain — e.g., `classroom`, 5 GHz) to a different environment (target domain — e.g., `meeting_room`, 2.4 GHz) degrades performance due to:
 
 - **Frequency band differences**: 2.4 GHz vs. 5 GHz multipath propagation profiles are structurally distinct
 - **Environmental geometry**: Different room layouts alter CSI propagation paths and reflections
-- **Partial label shift**: Target domain may have fewer activity classes than source (Y_t ⊂ Y_s)
-- **Multi-user concurrency**: Up to M=6 users producing superimposed reflections simultaneously
+- **Partial label shift**: Target domain may have fewer activity classes than source (`Y_t ⊂ Y_s`)
+- **Multi-user concurrency**: Up to `M=6` users producing superimposed reflections simultaneously
 
 ### Partial-Set Adaptation
 
-In **partial domain adaptation**, the target label space Y_t ⊆ Y_s:
+In **partial domain adaptation**, the target label space `Y_t ⊆ Y_s`:
 
 | Protocol | Source Classes | Target Classes |
 |---|---|---|
-| `closed_set` | {1, 2, 3, 4, 5, 6} | {1, 2, 3, 4, 5, 6} |
-| `partial_75` | {1, 2, 3, 4, 5, 6} | {1, 2, 3, 4} — Wave & Pick-up absent |
-| `partial_50` | {1, 2, 3, 4, 5, 6} | {1, 2, 3} — Fall, Wave & Pick-up absent |
+| `closed_set` | `{1, 2, 3, 4, 5, 6}` | `{1, 2, 3, 4, 5, 6}` |
+| `partial_75` | `{1, 2, 3, 4, 5, 6}` | `{1, 2, 3, 4}` — Wave & Pick-up absent |
+| `partial_50` | `{1, 2, 3, 4, 5, 6}` | `{1, 2, 3}` — Fall, Wave & Pick-up absent |
 
-Standard adaptation methods (SHOT, IM) suffer **negative transfer** under partial-set conditions — absent source classes corrupt the diversity loss, forcing the model to spread predictions across classes that don't exist in the target environment. CAPA-Fi explicitly suppresses this via a learned category mask `γ_k`.
+Standard source-free entropy/diversity methods suffer **negative transfer** under partial-set conditions — absent source classes corrupt the diversity loss, forcing the model to spread predictions across classes that do not exist in the target environment. CAPA-Fi explicitly suppresses this via a learned category mask `γ_k`.
 
 ### Multi-User Complexity
 
-A single CSI snapshot may contain **up to M=6 concurrent users**, each performing a different activity. The model must output a **set** of predictions — not a single label — which requires:
+A single CSI snapshot may contain **up to `M=6` concurrent users**, each performing a different activity. The model outputs a **set** of predictions — not a single label — which requires:
 - **Permutation-invariant training**: Hungarian matching before cross-entropy
-- **Multi-slot output head**: M=6 parallel predictions over K+1=7 classes
+- **Multi-slot output head**: `M=6` parallel predictions over `K+1=7` classes
 - **Occupancy gating**: Distinguishing empty rooms from occupied ones
 
 ---
 
 ## 2. System Overview
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                            CAPA-Fi Pipeline                             │
 │                                                                         │
 │  ┌──────────────┐    ┌──────────────────────┐    ┌───────────────────┐  │
-│  │  MODULE 1    │    │      MODULE 2         │    │     MODULE 3      │  │
+│  │  MODULE 1    │    │      MODULE 2        │    │     MODULE 3      │  │
 │  │  Data Engine │───▶│  Model Architecture  │───▶│ Adaptation Engine │  │
-│  │  (Abey J.P.) │    │  (Ashlin Joe)        │    │ (Athishta P.A.)  │  │
+│  │  (Abey J.P.) │    │  (Ashlin Joe)        │    │ (Athishta P.A.)   │  │
 │  └──────────────┘    └──────────────────────┘    └────────┬──────────┘  │
 │                                                           │             │
-│  WiMANS .npy ──▶ [B,3,3000,30] ──▶ HARModel ──▶ Adapted HARModel     │
+│  WiMANS / Ext .npy ─▶ [B,3,3000,30] ─▶ HARModel ─▶ Adapted HARModel     │
 │                                                           │             │
 │                                         ┌─────────────────▼───────────┐ │
 │                                         │       MODULE 4              │ │
@@ -82,55 +83,58 @@ A single CSI snapshot may contain **up to M=6 concurrent users**, each performin
 
 ### Module 1 — Data Pipeline
 
-**File**: `src/dataset.py`  
+**Files**: `src/dataset.py`, `src/dataset_external.py`, `src/esp32_live_demo.py`  
 **Utilities**: `src/utils/download_data.py`, `src/utils/augmentation.py`
 
-Loads WiMANS `.npy` CSI files referenced by `splits/source_split.csv` and `splits/target_split.csv`.
+Loads WiMANS `.npy` CSI files directly from WiMANS's native `annotation.csv` using domain filtering (`build_wimans_source_df`, `build_wimans_target_df`), unmapped-activity filtering (`filter_mapped_activities`), and session-grouped splitting (`split_by_session`) — with zero external `splits/*.csv` dependencies.
 
 #### 1a. Data Download (`src/utils/download_data.py`)
 
-```
+```text
 download_wimans_dataset()
     ├─ Check if .npy files already present in data/raw/WiMANS/
     ├─ kagglehub.dataset_download("shuokanghuang/wimans")  [with auto-resume, max 50 retries]
     ├─ Recursively discover .npy files in downloaded directory
     ├─ NTFS hard-link to data/raw/WiMANS/ (0 extra disk space on Windows)
+    ├─ Auto-link/copy native annotation.csv to data/raw/WiMANS/annotation.csv
     └─ Optional: cleanup ~/.cache/kagglehub/ archive (~50 GB reclaimed)
 ```
 
-#### 1b. Dataset Preprocessing (`MultiUserCSIDatasetWithPreprocessing`)
+#### 1b. WiMANS Dataset Preprocessing (`MultiUserCSIDatasetWithPreprocessing`)
 
+```text
+WiMANS annotation.csv
+    ├─ build_wimans_domain_df(environment, wifi_band)
+    ├─ filter_mapped_activities()  ──► Drops rows containing 'jump' or 'rotation'
+    └─ split_by_session()          ──► Deterministic session-grouped split (0 overlap)
+
+Raw .npy  [Time, Tx, Rx, S=30]
+    ├─ Step 1: Reshape [T, Tx, Rx, 30] → [Tx*Rx, T, 30] and take first C = 3 channels
+    ├─ Step 2: Z-score normalize over valid unpadded frames [0:min(T, 3000)] per channel
+    └─ Step 3: Zero-pad or truncate Time axis → [C=3, T=3000, S=30], cache float16 if enabled
+
+Output: x [3, 3000, 30] (float32),  target_slots [6] (torch.long)
 ```
-Raw .npy  [Time, Tx, Rx, Subcarriers]
-    │
-    ├─ Step 1: Pad / truncate Time axis → fixed_length = 3000
-    ├─ Step 2: Reshape [T, Tx, Rx, S] → [T, Channels=Tx*Rx, S] → permute → [C, T, S]
-    ├─ Step 3: Clip or zero-pad to C = 3 channels
-    └─ Step 4: Per-sample z-score normalisation: (x - mean) / (std + 1e-5)
-                (mean/std computed over T×S axes per channel independently)
 
-Output: x [3, 3000, 30],  target_slots [6]  (dtype=torch.long)
-```
+If no `.npy` files exist and `strict=False` (default), a deterministic per-index synthetic tensor is returned. If `strict=True`, `FileNotFoundError` is raised.
 
-If no `.npy` file is found and `strict=False` (default), a synthetic random tensor is returned. If `strict=True`, a `FileNotFoundError` is raised.
+#### 1c. External Generalization Datasets (`src/dataset_external.py`)
 
-#### 1c. Activity-to-Class Mapping
+`ExternalCSIDataset` (`from_ehunam`, `from_csi_bfi_har`) standardizes 2D/3D/4D `EHUNAM` (single-user and `walk+sit` multi-user folders) and `CSI-BFI-HAR` `.npy` arrays to `[3, 3000, 30]` via vectorized bilinear interpolation (`F.interpolate`) and per-channel Z-score normalization, leaving WiMANS `src/dataset.py` strictly isolated.
+
+#### 1d. Activity-to-Class Mapping & Multi-Slot Encoding (`extract_target_slots`)
 
 | Class | Activity | Aliases |
 |---|---|---|
-| 0 | NO_PERSON | `no_person`, `none`, `nothing` |
-| 1 | Walk | `walk` |
-| 2 | Sit | `sit`, `sit_down` |
-| 3 | Stand | `stand`, `stand_up` |
-| 4 | Fall | `fall`, `lie_down` |
-| 5 | Wave | `wave` |
-| 6 | Pick-up | `pick_up`, `pickup` |
+| 0 | `NO_PERSON` | `no_person`, `none`, `nothing` |
+| 1 | `Walk` | `walk`, `walking` |
+| 2 | `Sit` | `sit`, `sit_down`, `sitting` |
+| 3 | `Stand` | `stand`, `stand_up`, `standing` |
+| 4 | `Fall` | `fall`, `lie_down`, `falling` |
+| 5 | `Wave` | `wave`, `waving` |
+| 6 | `Pick-up` | `pick_up`, `pickup`, `picking_up` |
 
-#### 1d. Multi-Slot Target Encoding (`extract_target_slots`)
-
-Up to 6 concurrent users. Active users fill the first `n` slots; remaining slots padded with `0` (NO_PERSON):
-
-```
+```text
 0 users: target_slots = [0, 0, 0, 0, 0, 0]
 1 user (Walk):           [1, 0, 0, 0, 0, 0]
 2 users (Walk, Sit):     [1, 2, 0, 0, 0, 0]
@@ -138,19 +142,7 @@ Up to 6 concurrent users. Active users fill the first `n` slots; remaining slots
 
 #### 1e. CSI Augmentation (`CSIAugmentor`)
 
-All augmentations are shape-preserving `[B, C, T, S]`:
-
-| Augmentation | Default | Description |
-|---|---|---|
-| `jitter` | ✓ enabled | Additive Gaussian noise (σ=0.05) |
-| `scaling` | ✓ enabled | Per-channel random multiplicative factor (σ=0.1) |
-| `magnitude_warp` | ✓ enabled | Smooth spline amplitude distortion (σ=0.2, knots=4) |
-| `slice_shuffle` | ✗ disabled | Random permutation of temporal segments |
-| `window_warp` | ✗ disabled | Time-axis stretch/compress of random window |
-
-Applied with probability `augment_prob=0.8` per batch.
-
-> 180° frequency inversion is **not** part of `CSIAugmentor` — it is created inline in the training loop via `torch.flip(x, dims=[-1])`.
+All augmentations preserve `[B, C, T, S]`: `jitter` (`σ=0.05`), `scaling` (`σ=0.1`), `magnitude_warp` (`σ=0.2`, `knots=4`) enabled by default (`augment_prob=0.8`); `slice_shuffle` and `window_warp` optional. Frequency inversion (`torch.flip(x, dims=[-1])`) is created inline during training and adaptation.
 
 ---
 
@@ -160,134 +152,71 @@ Applied with probability `augment_prob=0.8` per batch.
 
 #### 2a. Backbone: `SpatialTemporalBackbone` (`src/models/backbone.py`)
 
-Encodes a raw CSI sample into a fixed-size latent vector `z ∈ ℝ^D`.
+Encodes a CSI sample into a fixed-size latent vector `z ∈ ℝ^256`:
 
-```
+```text
 Input: [B, C=3, T=3000, S=30]
   │
   ├─ CNN Block 1: Conv2D(3→32,  k=3, pad=1) + BN + ReLU + MaxPool2D(2,2) → [B, 32,  1500, 15]
   ├─ CNN Block 2: Conv2D(32→64, k=3, pad=1) + BN + ReLU + MaxPool2D(2,2) → [B, 64,   750,  7]
   ├─ CNN Block 3: Conv2D(64→128,k=3, pad=1) + BN + ReLU + MaxPool2D(2,2) → [B, 128,  375,  3]
   │
-  ├─ Reshape: [B, 128, 375, 3] → permute → [B, 375, 128] → reshape → [B, 375, 384]  (C*S = 128*3)
-  ├─ BiLSTM(input=384, hidden=128, layers=2, bidirectional=True, dropout=0.2) → [B, 375, 256]
-  └─ Global mean-pool over time axis → z: [B, 256]
+  ├─ Reshape: [B, 128, 375, 3] → permute → [B, 375, 128*3=384]  (dynamic: final_cnn_channels * (S // 8))
+  ├─ BiLSTM(input=lstm_input_size, hidden=128, layers=2, bidirectional=True, dropout=0.2) → [B, 375, 256]
+  ├─ Pool: [lstm_out.mean(dim=1), lstm_out.amax(dim=1)] → [B, 512]
+  └─ Temporal Projection: Linear(512, 256) + LayerNorm(256) + GELU → z: [B, 256]
 ```
 
-Note: The LSTM `input_size` is hardcoded to 384 (= 128 channels × 3 remaining subcarriers after 3 rounds of MaxPool2D(2,2) on S=30).
+Using `[mean_pool, max_pool]` + `Linear + LayerNorm + GELU` preserves transient motions (`Fall`, `Pick-up`) alongside sustained states without changing the `[B, 256]` output contract.
 
 #### 2b. Classifier: `MultiSlotLinear` (`src/models/classifier.py`)
 
-Maps latent embedding to M concurrent activity predictions.
-
-```
-z [B, 256]
-  └─ Linear(256, M*(K+1) = 6*7 = 42) → reshape → logits [B, M=6, K+1=7]
+```text
+z [B, 256] → Linear(256, M*(K+1) = 42) → reshape → logits [B, M=6, K+1=7]
 ```
 
-**Frozen during adaptation** (`requires_grad = False`). Returns raw logits — no softmax applied. Cross-entropy loss applies log-softmax internally.
+**Frozen during adaptation** (`requires_grad = False`). Returns raw pre-softmax logits.
 
 #### 2c. Rotation Head: `BinaryRotationMLP` (`src/models/rotation_head.py`)
 
-Self-supervised auxiliary head for 180° rotation detection (subcarrier-axis inversion).
-
-```
-z [B, 256]
-  └─ Linear(256, 64) → ReLU → Linear(64, 2) → rot_logits [B, 2]
+```text
+z [B, 256] → Linear(256, 64) → ReLU → Linear(64, 2) → rot_logits [B, 2]
 ```
 
-**Trainable during both source training and adaptation.** Labels: `0` = original, `1` = freq-inverted.
+**Trainable during both source training and adaptation.** Labels: `0` = original, `1` = subcarrier-inverted (`dims=[-1]`).
 
-#### 2d. Hungarian Matcher: `HungarianMatcher` (`src/models/matcher.py`)
+#### 2d. Vectorized Hungarian Matcher (`src/models/matcher.py`)
 
-Finds the minimum-cost bipartite assignment between M predicted slots and M ground-truth slots.
-
-```
-For each sample b in batch:
-    cost_matrix[b, i, j] = -log_softmax(logits[b, i])[target_slots[b, j]]
-    (row_ind, col_ind) = scipy.optimize.linear_sum_assignment(cost_matrix[b])
-```
-
-> **Non-differentiable** — runs under `@torch.no_grad()`. Predictions are `.detach()`-ed before cost computation. Only assignment indices are returned; no gradient flows through this module.
+Builds `[B, M, M]` cost matrices in vectorized PyTorch under `@torch.no_grad()` using `F.log_softmax(logits.detach().float(), dim=-1)` and advanced indexing (`-log_probs[batch_idx, slot_idx, target_idx]`), then solves `scipy.optimize.linear_sum_assignment` per sample. Zero gradients flow through this module.
 
 #### 2e. Unified Model: `HARModel` (`src/models/har_model.py`)
 
-Wires backbone + classifier + rotation head into a single `nn.Module`. Provides checkpoint I/O with separately-addressable component state dicts.
+Wires `backbone` + `classifier` + `rotation_head` with aliases `slot_head ≡ classifier` and `rot_head ≡ rotation_head`, `freeze_classifier()`, `unfreeze_backbone()`, `from_config(config)`, `save_checkpoint()`, and `load_checkpoint()`.
 
-```python
-# Forward passes
-logits, z   = model.forward(x)           # x [B,3,3000,30] → logits [B,6,7], z [B,256]
-rot_logits  = model.forward_rotation(z)  # z [B,256] → rot_logits [B,2]
+#### 2f. Vectorized Source Losses (`src/models/losses.py`)
 
-# Gradient control
-model.freeze_classifier()   # classifier.requires_grad = False
-model.unfreeze_backbone()   # backbone + rotation_head.requires_grad = True
+- **`MatchedCrossEntropyLoss`**: Gathers matched logits `[B, M, K+1]` and targets `[B, M]` via vectorized indexing and runs a single `F.cross_entropy(..., weight=class_weights)` call. Default `no_person_weight=0.25` (normalized across all `7` classes) prevents Class `0` empty-slot collapse.
+- **`SourceTrainingLoss`**: `L_source = L_matched_CE + λ_rot_source × F.cross_entropy(rot_logits, rot_labels)`.
 
-# Checkpoint I/O
-model.save_checkpoint(path, epoch, optimizer, config)
-# Saves: {'backbone': ..., 'classifier': ..., 'rotation_head': ..., 'epoch': ..., 'optimizer': ..., 'config': ...}
+#### 2g. Source Training (`src/models/train_source.py`)
 
-model.load_checkpoint(path)
-# Loads backbone, classifier, rotation_head state dicts independently
-
-# Class method constructor
-model = HARModel.from_config(config_dict)
+```text
+1. Build source_df via build_wimans_source_df(env="classroom", band="5GHz") → split_by_session(val_ratio=0.15)
+2. Per batch (CUDA AMP autocast + GradScaler when on GPU):
+   - x_aug = CSIAugmentor()(x)
+   - x_combined, rot_labels, B = create_rotation_pair(x_aug)  [subcarrier flip dims=[-1]]
+   - z_combined = model.backbone(x_combined)                  [2B, 256]
+   - logits = model.classifier(z_combined[:B])                [B, 6, 7] (skips rotated half)
+   - rot_logits = model.forward_rotation(z_combined)          [2B, 2]
+   - losses = SourceTrainingLoss(logits, target_slots, rot_logits, rot_labels)
+   - scaler.scale(losses["total"]).backward() → unscale_ → clip_grad_norm_(1.0) → scaler.step → scaler.update
+3. Validate with validate_one_epoch() and compute composite score:
+   val_score = 0.6 * ActiveAcc + 0.4 * SlotAcc - 0.1 * OccMAE
+4. Save weights-only checkpoints/source_model.pt when val_score improves (after Epoch 2 warmup)
+   and save full resumable checkpoints/source_resume.pt every epoch (--resume supported).
 ```
 
-Aliases: `model.slot_head ≡ model.classifier`, `model.rot_head ≡ model.rotation_head`
-
-#### 2f. Source Losses (`src/models/losses.py`)
-
-**`MatchedCrossEntropyLoss`**: Permutation-invariant cross-entropy using Hungarian matching.
-
-```
-For each sample b in batch:
-    For each matched (pred_slot, gt_slot) pair:
-        loss += CrossEntropy(logits[b, pred_slot, :], target_slots[b, gt_slot])
-return total_loss / (B * M)
-```
-
-**`SourceTrainingLoss`**: Combined source training objective.
-
-```
-L_source = L_matched_CE(logits, target_slots) + λ_rot_source × CrossEntropy(rot_logits, rot_labels)
-```
-
-`λ_rot_source` must be explicitly set in `configs/default_config.yaml` — no default fallback (raises `ValueError` if missing).
-
-#### 2g. Source Training: `train_source.py` (`src/models/train_source.py`)
-
-Full source domain pre-training pipeline.
-
-**Per-batch pipeline:**
-
-```
-1. Load (x [B,3,3000,30], target_slots [B,6]) from DataLoader
-2. Apply CSIAugmentor (jitter, scaling, magnitude_warp)
-3. create_rotation_pair(x_aug):
-   - x_rotated = flip(x_aug, dims=[-1])    ← subcarrier-axis inversion ONLY
-   - x_combined = cat([x_aug, x_rotated])  → [2B, 3, 3000, 30]
-   - rot_labels = [0...0, 1...1]           → [2B]
-4. logits_combined, z_combined = model(x_combined)  → [2B,6,7], [2B,256]
-5. logits = logits_combined[:B]                      → [B,6,7]
-6. rot_logits = model.forward_rotation(z_combined)  → [2B,2]
-7. losses = SourceTrainingLoss(logits, target_slots, rot_logits, rot_labels)
-8. losses["total"].backward()
-9. clip_grad_norm_(model.parameters(), max_norm=1.0)
-10. optimizer.step()
-```
-
-**Dual-LR AdamW optimizer:**
-
-```python
-optimizer = AdamW([
-    {"params": backbone_and_classifier_params, "lr": 1e-3,  "weight_decay": 1e-4},
-    {"params": rotation_head_params,           "lr": 1e-2,  "weight_decay": 1e-4},
-])
-scheduler = CosineAnnealingLR(optimizer, T_max=epochs)
-```
-
-Saves `checkpoints/source_model.pt` on best loss improvement, `checkpoints/source_model_final.pt` after all epochs.
+Dual-LR `AdamW`: `base_params` at `1e-3`, `rotation_head` at `2e-3` (`2×` backbone rate), `lambda_rot_source = 0.15`.
 
 ---
 
@@ -297,155 +226,29 @@ Saves `checkpoints/source_model.pt` on best loss improvement, `checkpoints/sourc
 
 #### 3a. Confidence Masking (`src/adaptation/confidence_masking.py`)
 
-**`compute_probs(logits)`**: Converts raw logits to clamped probabilities.
-
-```
-probs = softmax(logits, dim=-1)              [B, M, K+1]
-probs = clamp(probs, min=1e-7, max=1-1e-7)
-```
-
-**`compute_sample_confidence(probs, tau_conf)`**: Per-sample entropy-based confidence weight.
-
-```
-H(p_{i,m}) = -Σ_k p_{i,m,k} · log(p_{i,m,k})       per-slot entropy
-w_{i,m}    = 1 - H(p_{i,m}) / log(K+1)              normalised to [0,1]
-w_i        = mean_m(w_{i,m})                          mean over M slots → [B]
-```
-
-High w_i = low entropy = confident prediction.
-
-**`compute_occupancy(probs)`**: Estimated room occupancy per sample.
-
-```
-p_bg  = probs[:, :, 0]               Class 0 (NO_PERSON) probability  [B, M]
-p_occ = 1 - mean_m(p_bg)                                              [B]
-```
-
-p_occ ≈ 0 → empty room; p_occ ≈ 1 → fully occupied.
-
-**`CategoryMaskEngine` (stateful `nn.Module`)**:
-
-EMA-tracked estimate of which activity categories are present in the target domain.
-
-```
-Per batch update (update_mask):
-    1. probs = softmax(logits)
-    2. act_probs = probs[:, :, 1:]        exclude Class 0
-    3. max_act_probs, pred_acts = act_probs.max(dim=-1)
-    4. confident_mask = max_act_probs >= tau_conf   (τ_conf = 0.15)
-    5. counts = bincount(pred_acts[confident_mask], minlength=num_classes)
-    6. freqs = counts / (sum(confident_mask) + ε)
-    7. μ_k ← β · μ_k + (1-β) · freqs_k       (EMA, β=0.90)
-    8. γ_0 = 1.0                              Class 0 always retained
-       γ_k = sigmoid((μ_k - τ_thresh) / τ_temp)  for k=1..K
-             (soft continuous gating prevents permanent class extinction)
-
-Temperature annealing (step_epoch):
-    τ_temp cosine-annealed from τ_temp_start (0.04) → τ_temp_end (0.015) over epochs
-    (sharpening class selection as predictions cluster)
-```
-
-**`compute_weights_and_masks(logits, mask_engine, tau_conf)`**: Main entry point returning `(w_i, γ_k, p_occ)`.
+- **`compute_probs(logits)`**: Clamped softmax `[B, M, K+1]`.
+- **`compute_sample_confidence(probs)`**: Active-slot-aligned normalized certainty over classes `1..K`, weighted by slot occupancy probability `p_act = probs[:, :, 1:].sum(dim=-1)` so multi-user samples are not penalized relative to empty-room samples.
+- **`compute_occupancy(probs)`**: `p_occ = 1 - mean_m(probs[:, m, 0])`.
+- **`CategoryMaskEngine`**: EMA (`β=0.90`) over confident (`max_act_prob >= τ_conf=0.15`) predictions with cosine-annealed temperature (`0.04 → 0.015`) producing soft category gates `γ_k = sigmoid((μ_k - τ_thresh) / τ_temp)` (`γ_0 = 1.0`).
 
 #### 3b. Loss Engine (`src/adaptation/loss_engine.py`)
 
-**`CAPAFiLossEngine`**: Combined CAPA-Fi adaptation objective (inherits `nn.Module`).
+1. **Category-Masked Conditional Entropy `L_ent`**: Masked & renormalized slot entropy over active categories weighted by `w_i`.
+2. **Active-Category Marginal Diversity `L_div`**: Computed strictly over active activity classes `1..K` (excluding Class `0` `NO_PERSON`), with inverse-frequency weights clamped `≤ 2.0`, scaled by `p_occ.mean()`.
+3. **Rotation SSL Loss `L_rot`**: Cross-entropy on `(rot_logits_0, rot_logits_180)`.
 
-**1. Category-Masked Conditional Entropy Loss `L_ent`** (minimised → sharp predictions on present classes):
-
-```
-p̃_{i,m,k} = (p_{i,m,k} · γ_k) / (Σ_j p_{i,m,j} · γ_j + ε)    masked, renormalised
-slot_entropy = -Σ_k p̃_{i,m,k} · log(p̃_{i,m,k} + ε)
-L_ent = mean_{i,m}(slot_entropy)
-```
-
-**2. Active-Category Marginal Diversity Loss `L_div`** (maximised → prevents class collapse):
-
-```
-avg_masked = mean_{i,m}(p̃_{i,m,k})            batch marginal over active classes
-active_avg = avg_masked[active_mask] / sum(avg_masked[active_mask] + ε)
-
-inv_freq_k = 1 / (active_avg_k + δ=0.05)        inverse-frequency weighting
-w_k = inv_freq_k / (mean(inv_freq_k) + ε)       normalised class weights
-
-L_div = Σ_{k ∈ active} w_k · active_avg_k · log(active_avg_k + ε)
-```
-
-If `occupancy_weight` is provided: `L_div = p̄_occ · L_div`
-
-**3. Rotation SSL Loss `L_rot`**:
-
-```
-rot_targets = cat([zeros(B), ones(B)])          [2B]: 0=original, 1=freq-inverted
-L_rot = CrossEntropy(rot_logits [2B, 2], rot_targets [2B])
-```
-
-**Total CAPA-Fi Objective:**
-
-```
-L_adapt = λ_ent · L_ent  +  λ_div · L_div  +  λ_rot · L_rot
-```
-
-Default weights: `λ_ent=1.0, λ_div=0.25, λ_rot=0.30`
-
-Returns a dict with both short-form and long-form keys for backward compatibility:
-`{loss, loss_ent, loss_div, loss_rot, loss_total, loss_entropy, loss_diversity, loss_rotation, mean_confidence, active_classes_count, occupancy_factor}`
+`L_adapt = λ_ent·L_ent + λ_div·L_div + λ_rot·L_rot` (defaults: `1.0`, `0.05`, `0.30`).
 
 #### 3c. Adaptation Trainer (`src/adaptation/trainer.py`)
 
-`TargetAdaptationTrainer` / `CAPAFiAdaptationEngine` (alias):
-
-**Constructor**: Freezes `slot_head` (classifier), unfreezes `backbone` and `rot_head`. Builds AdamW optimizer on trainable params only. Initialises `CategoryMaskEngine` and `CAPAFiLossEngine`.
-
-**`adapt_epoch(target_loader)`**: Single adaptation epoch over unlabeled target data.
-
-```
-For each batch (x_target):
-    1. x_target_180 = flip(x_target, dims=[-1])   ← subcarrier inversion only
-    2. logits, z = model(x_target)
-    3. rot_logits_0 = model.forward_rotation(z)
-    4. _, z_180 = model(x_target_180)
-    5. rot_logits_180 = model.forward_rotation(z_180)
-    6. γ_k, mean_conf = mask_engine.update_mask(logits)
-    7. w_i = compute_sample_confidence(compute_probs(logits), tau_conf=0.15)
-    8. p_occ = compute_occupancy(compute_probs(logits))
-    9. rot_logits = cat([rot_logits_0, rot_logits_180])   [2B, 2]
-       rot_targets = cat([zeros(B), ones(B)])              [2B]
-    10. loss_dict = loss_engine(logits, rot_logits, rot_targets, γ_k, p_occ)
-    11. loss_dict["loss_total"].backward()
-    12. clip_grad_norm_(trainable_params, max_norm=1.0)
-    13. optimizer.step()
-    14. Accumulate telemetry (loss, entropy, diversity, rotation, confidence, active classes, occupancy)
-
-Returns: EpochMetrics (float subclass + dict)
-```
-
-**`adapt(target_loader, epochs, save_path, results_path, verbose)`**: Multi-epoch loop with CosineAnnealingLR scheduler, checkpoint saving, and JSON telemetry export.
-
-**`verify_classifier_frozen(state_before)`**: Verifies g_θ weights are bitwise identical to pre-adaptation snapshot.
-
-**Ablation toggles** (controlled by config):
-- `enable_category_filtering=False` → `γ_k = ones(...)` (ablates the category mask)
-- `enable_occupancy_weighting=False` → `p_occ = ones(...)` (ablates occupancy gate)
+`TargetAdaptationTrainer` / `CAPAFiAdaptationEngine`:
+- **Parameter & BatchNorm isolation**: Freezes `slot_head` (`requires_grad=False`) and forces all `nn.BatchNorm1d`/`nn.BatchNorm2d` layers into `.eval()` mode at the start of `adapt_epoch()` so target batch/occupancy shifts cannot corrupt source BatchNorm running statistics.
+- **Zero-waste rotation pass**: Computes `logits, z = self.model(x_target)` on the original batch and calls `z_180 = self.model.backbone(x_target_180)` directly on the subcarrier-inverted view, skipping the redundant `classifier` forward pass on `x_target_180`.
+- **CUDA AMP**: Runs forward + loss inside `torch.amp.autocast("cuda", enabled=self.use_amp)` with `GradScaler`, casting logits to `float32` for probability/mask computation.
 
 #### 3d. Adaptation Runner (`src/adaptation/run_adaptation.py`)
 
-CLI entry point for the full adaptation pipeline:
-
-```
-1. Load configs/default_config.yaml
-2. Build/load target DataLoader
-   - Prefers splits/target_split.csv + real .npy files
-   - Falls back to 64 synthetic CSI samples if data not available
-3. Load/create model
-   - Loads checkpoints/source_model.pt if available
-   - Falls back to initialized MockHARModel (matching API contract)
-4. Instantiate CAPAFiAdaptationEngine(model, config)
-5. Snapshot classifier state before adaptation
-6. trainer.adapt(target_loader, epochs=5, save_path, results_path, verbose=True)
-7. verify_classifier_frozen(state_before)   [assert invariant]
-8. Print final telemetry summary
-```
+Builds the WiMANS target domain (`build_wimans_target_df`, `env="meeting_room"`, `band="2.4GHz"`), splits by session (`70%` `target_adapt`, `30%` held-out `target_test`, `session_overlap=0`), loads `checkpoints/source_model.pt` into `HARModel`, adapts via `CAPAFiAdaptationEngine`, asserts `verify_classifier_frozen()`, and saves `checkpoints/adapted_model.pt` + `results/adaptation_history.json`.
 
 ---
 
@@ -455,138 +258,53 @@ CLI entry point for the full adaptation pipeline:
 
 #### 4a. Evaluation Metrics (`src/evaluation/metrics.py`)
 
-Multi-user output requires permutation-invariant evaluation via Hungarian matching before any metric computation.
+After Hungarian bipartite alignment (`match_slots_hungarian`), `evaluate_predictions()` computes:
+- `slot_wise_accuracy` (`compute_slot_wise_accuracy(..., ignore_empty=False)`)
+- `active_slot_accuracy` (`compute_slot_wise_accuracy(..., ignore_empty=True)`)
+- `occupancy_mae` (`compute_occupancy_mae`)
+- `macro_f1` & `macro_f1_active` (`compute_macro_f1`)
+- `per_class_f1` (`compute_per_class_f1` for `Walk`, `Sit`, `Stand`, `Fall`, `Wave`, `Pick-up`)
+- `exact_match_ratio` (`compute_exact_match_ratio`)
 
-**`match_slots_hungarian(logits, target_slots)`**:
+`evaluate_dataloader(model, dataloader, device="cpu")` evaluates any `(x, target_slots)` DataLoader (WiMANS, `EHUNAM`, or `CSI-BFI-HAR`).
 
-```
-For each sample b:
-    cost_matrix[m, j] = -log(probs[b, m, target_slots[b, j]] + ε)
-    (row_ind, col_ind) = linear_sum_assignment(cost_matrix)
-    matched_preds[b, col_ind] = argmax(logits[b, row_ind], dim=-1)
-Returns: matched_preds [B, M],  matched_probs [B, M, K+1]
-```
+#### 4b. Benchmarking & Publication Exports (`src/evaluation/benchmark.py`)
 
-**Metric functions** (all computed on Hungarian-matched predictions):
+Evaluates real `source_model` and `adapted_model` checkpoints on the held-out 30% `target_test` split (never seen during adaptation) and optional external datasets (`--ehunam-dir`, `--csibfi-dir` via `ExternalCSIDataset`), printing and exporting three standardized tables with **zero fabricated or offset-derived fallback numbers** (missing checkpoints or datasets display `--`):
 
-| Function | Formula | Description |
-|---|---|---|
-| `compute_slot_wise_accuracy` | `mean(ŷ == y)` | All-slot accuracy (incl. empty) |
-| `compute_slot_wise_accuracy(ignore_empty=True)` | `mean(ŷ == y where y≠0)` | Active-user-only accuracy |
-| `compute_occupancy_mae` | `mean(|count(ŷ≠0) - count(y≠0)|)` | Multi-user count error |
-| `compute_macro_f1` | sklearn `f1_score(average='macro')` | Class-balanced F1 |
-| `compute_exact_match_ratio` | `mean(all M slots correct)` | Strictest per-sample metric |
-
-**`evaluate_predictions(logits, target_slots, num_classes=7)`**: Runs full pipeline and returns all metrics as a dict.
-
-#### 4b. Benchmarking & Visualisations (`src/evaluation/benchmark.py`)
-
-**`run_benchmark(config, protocol, model_checkpoint, num_eval_samples, export_latex)`**:
-
-```
-1. Build HARModel and load checkpoint (adapted_model.pt)
-2. Ingest evaluation data:
-   - Prefers real WiMANS samples from splits/target_split.csv filtered to protocol classes
-   - Falls back to 64 synthetic samples if data unavailable
-3. Forward pass → logits, latents
-4. evaluate_predictions() → all metrics
-5. Save results/benchmark_{protocol}.json
-6. Build comparison dict against 5 literature baselines
-7. format_terminal_table() → print to stdout
-8. plot_benchmark_summary() → unified 2×2 subplot .png
-9. plot_confusion_matrix() → standalone confusion matrix .png
-10. [optional] export_latex_table() → .tex file
-```
-
-**Visualisation outputs:**
-
-| File | Content |
-|---|---|
-| `results/benchmark_{protocol}.png` | 2×2 subplot: confusion matrix + paradigm comparison + occupancy MAE + convergence curves |
-| `results/confusion_matrix_{protocol}.png` | Standalone row-normalised confusion matrix heatmap |
-| `results/adaptation_loss_curves.png` | Multi-epoch entropy/diversity/total loss + confidence w_i |
-| `results/benchmark_table_{protocol}.tex` | LaTeX comparison table (`--export-latex`) |
-
-**t-SNE visualisation** (`plot_tsne_embeddings`): 2D projection of backbone embeddings z [N, 256] using `sklearn.manifold.TSNE(n_components=2, perplexity=min(30, N//4))`.
+1. **Table 1 (`results/table_1_wimans.tex`)** — WiMANS Standalone (`Source-only` vs. `CAPA-Fi` across `closed_set`, `partial_75`, `partial_50`).
+2. **Table 2 (`results/table_2_mushotfi_comparison.tex`)** — Baseline Comparison vs. `MU-SHOT-Fi` (closed-set values supplied via `--mushotfi-slot-acc`, `--mushotfi-occ-mae`, `--mushotfi-macro-f1` or config, defaulting to `--`; `partial_75` and `partial_50` marked `N/A`).
+3. **Table 3 (`results/table_3_external_datasets.tex`)** — Cross-Dataset Generalization (`WiMANS (Target)`, `EHUNAM`, `CSI-BFI-HAR`).
+4. **LaTeX Variables (`results/benchmark_variables.tex`)** — `\newcommand` macros populated strictly from real evaluated values or `--` / `N/A`.
 
 ---
 
 ## 4. End-to-End Workflow Pipeline
 
-```
-═══════════════════════════════════════════════════════════════════════════
+```text
 PHASE 0: DATA DOWNLOAD
-─────────────────────────────────────────────────────────────────────────
 python -m src.utils.download_data
-    └── data/raw/WiMANS/*.npy  (49.3 GB, auto-resumed on network drops)
+    └── data/raw/WiMANS/*.npy + annotation.csv
 
-═══════════════════════════════════════════════════════════════════════════
 PHASE 1: SOURCE TRAINING
-─────────────────────────────────────────────────────────────────────────
-splits/source_split.csv  +  data/raw/WiMANS/*.npy
-    │
-    ▼
-MultiUserCSIDatasetWithPreprocessing
-    x: [B, 3, 3000, 30],  target_slots: [B, 6]
-    │
-    ▼
-src/models/train_source.py
-    ├─ CSIAugmentor (jitter, scale, magnitude_warp, prob=0.8)
-    ├─ create_rotation_pair → x_combined [2B, 3, 3000, 30]  (subcarrier flip)
-    ├─ HARModel forward → logits [B, 6, 7],  rot_logits [2B, 2]
-    ├─ HungarianMatcher → assignments
-    ├─ SourceTrainingLoss = L_matched_CE + λ_rot_source × L_rotation
-    ├─ clip_grad_norm + AdamW (dual LR: backbone 1e-3, rot_head 1e-2)
-    └─ CosineAnnealingLR scheduler
-    │
-    ▼
-checkpoints/source_model.pt  (best loss)
-checkpoints/source_model_final.pt  (final epoch)
+build_wimans_source_df(env="classroom", band="5GHz") → split_by_session(val_ratio=0.15)
+    └── python -m src.models.train_source --config configs/default_config.yaml
+        ├── CUDA AMP + vectorized HungarianMatcher + MatchedCrossEntropyLoss(no_person_weight=0.25)
+        ├── z_combined = model.backbone(x_combined); logits = model.classifier(z_combined[:B])
+        └── Saves checkpoints/source_model.pt (best val_score) & checkpoints/source_resume.pt
 
-═══════════════════════════════════════════════════════════════════════════
 PHASE 2: TARGET ADAPTATION
-─────────────────────────────────────────────────────────────────────────
-checkpoints/source_model.pt  +  splits/target_split.csv (UNLABELED)
-    │
-    ▼
-src/adaptation/run_adaptation.py
-    ├─ Load model → freeze g_θ (classifier), unfreeze f_θ + h_ψ
-    ├─ AdamW on trainable params only (lr=2e-5)
-    ├─ Per epoch: adapt_epoch(target_loader)
-    │       Per batch:
-    │         x_180 = flip(x, dims=[-1])
-    │         logits, z = model(x);  rot_0 = model.forward_rotation(z)
-    │         _, z_180 = model(x_180);  rot_180 = model.forward_rotation(z_180)
-    │         γ_k, mean_conf = mask_engine.update_mask(logits)  [EMA]
-    │         w_i = compute_sample_confidence(probs)
-    │         p_occ = compute_occupancy(probs)
-    │         L_total = λ_ent·L_ent + λ_div·L_div + λ_rot·L_rot
-    │         L_total.backward(); clip_grad_norm; optimizer.step()
-    ├─ verify_classifier_frozen(state_before)  [assert]
-    └─ CosineAnnealingLR scheduler
-    │
-    ▼
-checkpoints/adapted_model.pt
-results/adaptation_history.json   (per-epoch telemetry)
+build_wimans_target_df(env="meeting_room", band="2.4GHz") → split_by_session(val_ratio=0.30) [70% target_adapt]
+    └── python -m src.adaptation.run_adaptation
+        ├── Freezes slot_head + BatchNorm1d/2d eval() + CUDA AMP
+        ├── z_180 = model.backbone(x_target_180)
+        ├── Verify classifier bitwise frozen
+        └── Saves checkpoints/adapted_model.pt & results/adaptation_history.json
 
-═══════════════════════════════════════════════════════════════════════════
 PHASE 3: EVALUATION & BENCHMARKING
-─────────────────────────────────────────────────────────────────────────
-checkpoints/adapted_model.pt
-    │
-    ▼
-src/evaluation/benchmark.py  (--protocol partial_75 / partial_50 / closed_set)
-    ├─ match_slots_hungarian → optimal bipartite alignment
-    ├─ evaluate_predictions → Slot-Acc, Active-Acc, Macro-F1, Occ-MAE, Exact-Match
-    ├─ format_terminal_table → comparative table (SHOT, WiFi-SFGADR, SAN,
-    │                          Partial-SFUDA, MU-SHOT-Fi, CAPA-Fi) printed to terminal
-    ├─ plot_benchmark_summary → results/benchmark_{protocol}.png  (2×2 subplots)
-    ├─ plot_confusion_matrix → results/confusion_matrix_{protocol}.png
-    └─ [optional] export_latex_table → results/benchmark_table_{protocol}.tex
-    │
-    ▼
-results/benchmark_{protocol}.json
-results/benchmark_{protocol}.png
+Held-out 30% target_test + optional EHUNAM / CSI-BFI-HAR
+    └── python -m src.evaluation.benchmark --all-protocols --export-latex
+        └── Saves results/benchmark_{protocol}.json, .png, table_1..3.tex, benchmark_variables.tex
 ```
 
 ---
@@ -599,14 +317,14 @@ results/benchmark_{protocol}.png
 | `x_combined` | `[2B, 3, 3000, 30]` | Rotation pair: original + freq-inverted |
 | `z` | `[B, 256]` | Backbone latent embedding |
 | `logits` | `[B, 6, 7]` | Multi-slot class logits (raw, pre-softmax) |
-| `probs` | `[B, 6, 7]` | Softmax probabilities, clamped [1e-7, 1-1e-7] |
-| `target_slots` | `[B, 6]` | Ground-truth class indices ∈ {0..6} |
+| `probs` | `[B, 6, 7]` | Softmax probabilities, clamped `[1e-7, 1-1e-7]` |
+| `target_slots` | `[B, 6]` | Ground-truth class indices `∈ {0..6}` |
 | `rot_logits` | `[2B, 2]` | Binary rotation logits (original + inverted) |
-| `rot_labels` | `[2B]` | 0=original, 1=freq-inverted |
-| `w_i` | `[B]` | Sample confidence weights ∈ [0, 1] |
-| `γ_k` | `[7]` | Category presence mask ∈ [0, 1], γ_0=1.0 always |
-| `p_occ` | `[B]` | Room occupancy factor ∈ [0, 1] |
-| `μ_k` | `[7]` | EMA running class presence statistics (buffer in CategoryMaskEngine) |
+| `rot_labels` | `[2B]` | `0`=original, `1`=freq-inverted |
+| `w_i` | `[B]` | Active-slot-aligned sample confidence weights `∈ [0, 1]` |
+| `γ_k` | `[7]` | Category presence mask `∈ [0, 1]`, `γ_0=1.0` |
+| `p_occ` | `[B]` | Room occupancy factor `∈ [0, 1]` |
+| `μ_k` | `[7]` | EMA running class presence statistics |
 
 ---
 
@@ -614,295 +332,114 @@ results/benchmark_{protocol}.png
 
 ### Source Training
 
-```
-L_source = L_matched_CE(logits [B,6,7], target_slots [B,6], Hungarian_assignments)
+```text
+L_source = L_matched_CE(logits [B,6,7], target_slots [B,6], Hungarian_assignments, class_weights)
          + λ_rot_source × CrossEntropy(rot_logits [2B,2], rot_labels [2B])
 ```
 
-- `L_matched_CE`: Hungarian-matched permutation-invariant cross-entropy, averaged over B×M pairs
-- `λ_rot_source = 0.3` (config: `source_training.lambda_rot_source`)
-- **Rotation strategy**: subcarrier-axis frequency inversion (`dims=[-1]`), NOT temporal flip (`dims=[-2]`)
-- **Dual-LR AdamW**: backbone+classifier at 1e-3, rotation_head at 1e-2 (10×)
-- **Scheduler**: CosineAnnealingLR(T_max=50)
-- **Gradient clip**: max_norm=1.0
-
-#### Critical Design Note: Why Subcarrier Inversion, Not Temporal Flip
-
-The backbone routes CSI through a **Bidirectional LSTM** then **global temporal mean-pooling**:
-
-```
-BiLSTM:  forward h→_t, backward h←_t  at each timestep t
-z = (1/T) Σ_t [h→_t || h←_t]
-```
-
-When the time axis is flipped (`dims=[-2]`), the BiLSTM's forward pass traces the original backward pass:
-
-```
-h→_t(x_reversed) ≈ h←_t(x_original)
-z(x_reversed) ≈ feature-permuted version of z(x_original)
-```
-
-After mean-pooling over T=375 steps, `z(x_reversed)` is near-identical in magnitude to `z(x_original)`. The rotation head receives two embeddings of identical norm → rotation loss plateaus at `ln(2) ≈ 0.693` (random guessing).
-
-**Subcarrier inversion** (`dims=[-1]`) reverses the OFDM frequency-bin ordering (bins 0..29 → 29..0). The 3 CNN blocks process this as a genuinely different spectral pattern. The resulting embedding `z_freq_inv` is maximally distinct from `z`, providing a real binary classification signal to the rotation head.
+- `λ_rot_source = 0.15`, `no_person_weight = 0.25`
+- Subcarrier-only inversion (`dims=[-1]`) breaks BiLSTM time-reversal symmetry
 
 ### Target Adaptation (CAPA-Fi)
 
-```
+```text
 L_adapt = λ_ent · L_ent  +  λ_div · L_div  +  λ_rot · L_rot
 ```
 
-Default weights (from `configs/default_config.yaml`):
-- `λ_ent = 1.0` (entropy minimisation)
-- `λ_div = 0.25` (diversity maximisation — moderated to prevent forced uniform predictions)
-- `λ_rot = 0.30` (rotation SSL)
-
-Parameters learned: **backbone f_θ** + **rotation head h_ψ**
-Parameters frozen: **classifier g_θ** — bitwise invariant, verified via `verify_classifier_frozen()` assertion.
+- Default weights: `λ_ent = 1.0`, `λ_div = 0.05`, `λ_rot = 0.30`
+- Trainable: `backbone` + `rotation_head`; Frozen: `classifier` (`slot_head`) + `BatchNorm1d/2d` stats
 
 ---
 
 ## 7. CAPA-Fi Novel Contributions
 
-### 1. Dynamic Category Presence Mask (γ_k)
-
-The core novel component. Per-class soft sigmoid gate updated via EMA over confident target predictions. Suppresses the diversity penalty on absent source categories, eliminating the primary failure mode of partial-set SFUDA (negative transfer).
-
-Unlike hard thresholding (Partial-SFUDA Unlearning), the sigmoid gating is continuous and temperature-annealed — preventing permanent extinction of minority classes that may be statistically underrepresented early in adaptation.
-
-### 2. Occupancy-Gated Diversity Loss
-
-Scales the marginal diversity penalty by estimated room occupancy `p̄_occ`. In fully empty rooms, no diversity pressure is applied — preventing the loss from penalising all-NO_PERSON predictions where no activity should be detected.
-
-### 3. Sample Confidence Weighting (w_i)
-
-Entropy-based, uncertainty-aware weighting of pseudo-label quality. Only confident samples (low per-slot entropy) drive the EMA statistics update in `CategoryMaskEngine`, making the system robust to highly uncertain batches typical of early adaptation.
-
-### 4. Rotation SSL on Unlabeled Target Data
-
-Subcarrier-axis frequency inversion provides a label-free geometric consistency signal during target adaptation — no labels required. The rotation head is updated jointly with the backbone, maintaining the self-supervised auxiliary task throughout adaptation.
-
-### 5. Permutation-Invariant Multi-User Prediction
-
-Hungarian Bipartite Matching is used consistently across:
-- Source training (MatchedCrossEntropyLoss + HungarianMatcher)
-- Target evaluation (match_slots_hungarian in metrics.py)
-
-The system is fully invariant to the ordering of concurrent users in the M=6 slot representation.
+1. **Dynamic Category Presence Mask (`γ_k`)**: Continuous cosine-annealed sigmoid gate suppressing diversity pressure on absent source classes without hard-threshold extinction.
+2. **Active-Class Occupancy-Gated Diversity (`p_occ`)**: Marginal diversity computed strictly over active classes `1..K` (clamped inverse-frequency `≤ 2.0`), scaled by `p̄_occ`.
+3. **Active-Slot Sample Confidence Weighting (`w_i`)**: Weights sample entropy by occupancy-weighted conditional activity certainty across slots.
+4. **BiLSTM-Safe Rotation SSL**: Subcarrier-axis inversion (`dims=[-1]`) avoids BiLSTM temporal symmetry collapse.
+5. **Permutation-Invariant Multi-User Prediction**: Vectorized Hungarian matching across source training and evaluation.
 
 ---
 
 ## 8. Configuration Reference
 
-`configs/default_config.yaml` governs all modules. Sections:
-
 | Section | Key | Value | Purpose |
 |---|---|---|---|
-| `system` | `seed` | 42 | Global RNG seed |
-| `system` | `device` | `cuda` | Compute device |
-| `system` | `num_workers` | 4 | DataLoader workers |
-| `data` | `window_size_T` | 3000 | CSI temporal window length |
-| `data` | `subcarriers_S` | 30 | OFDM subcarrier count |
-| `data` | `channels_C` | 3 | Antenna channel pairs |
-| `data` | `sampling_rate_hz` | 1000 | CSI packet frequency |
-| `data` | `protocol` | `partial_75` | Active partial-shift protocol |
-| `data` | `source_classes` | [1..6] | Source activity class IDs |
-| `data` | `target_classes_partial_75` | [1,2,3,4] | Target classes: Wave & Pick-up absent |
-| `data` | `target_classes_partial_50` | [1,2,3] | Target classes: Fall, Wave, Pick-up absent |
-| `model` | `max_users_M` | 6 | Concurrent user slots |
-| `model` | `num_activity_classes_K` | 6 | Activity classes (excl. NO_PERSON) |
-| `model` | `total_classes` | 7 | K+1 (incl. class 0: NO_PERSON) |
-| `model` | `spatial_channels` | [32, 64, 128] | CNN channel progression |
-| `model` | `temporal_hidden_dim` | 128 | BiLSTM hidden dim per direction |
-| `model` | `temporal_layers` | 2 | BiLSTM stacked layers |
-| `model` | `latent_dim_D` | 256 | Backbone embedding dimension |
-| `model` | `dropout` | 0.2 | CNN + BiLSTM dropout |
-| `source_training` | `epochs` | 50 | Source training epochs |
-| `source_training` | `batch_size` | 32 | Source DataLoader batch size |
-| `source_training` | `learning_rate` | 1e-3 | Backbone + classifier LR |
-| `source_training` | `learning_rate_rot_head` | 1e-2 | Rotation head LR (10× backbone) |
-| `source_training` | `lambda_rot_source` | 0.3 | Source rotation SSL weight |
-| `source_training` | `grad_clip_norm` | 1.0 | Max gradient L2 norm |
-| `adaptation` | `method` | `capa_fi` | `source_only`, `shot`, `mu_shot_fi`, `capa_fi` |
-| `adaptation` | `freeze_classifier` | `true` | Enforce g_θ requires_grad=False |
-| `adaptation` | `epochs` | 30 | Target adaptation epochs |
-| `adaptation` | `batch_size` | 32 | Target DataLoader batch size |
-| `adaptation` | `learning_rate_backbone` | 2e-5 | Backbone adaptation LR |
-| `adaptation` | `lambda_ent` | 1.0 | Entropy weight |
-| `adaptation` | `lambda_div` | 0.25 | Diversity weight |
-| `adaptation` | `lambda_rot` | 0.30 | Rotation SSL weight |
-| `adaptation` | `grad_clip_norm` | 1.0 | Max gradient L2 norm |
-| `adaptation` | `tau_conf` | 0.15 | Confidence threshold for EMA |
-| `adaptation` | `tau_thresh` | 0.05 | Category presence cutoff |
-| `adaptation` | `tau_temp` | 0.04 | Sigmoid temperature (annealed) |
-| `adaptation` | `ema_decay_beta` | 0.90 | EMA smoothing factor for μ_k |
-| `evaluation` | `metrics` | [slot_acc, occ_mae, macro_f1, exact_match] | Evaluation metrics list |
-| `evaluation` | `output_dir` | `results/` | Evaluation output directory |
+| `system` | `seed` / `device` / `num_workers` | `42` / `cuda` / `4` | Reproducibility, device, workers |
+| `data` | `window_size_T` / `subcarriers_S` / `channels_C` | `3000` / `30` / `3` | CSI tensor dimensions |
+| `model` | `max_users_M` / `total_classes` / `latent_dim_D` | `6` / `7` / `256` | Multi-slot head & latent dims |
+| `source_training` | `epochs` / `batch_size` | `50` / `32` | Source training schedule |
+| `source_training` | `learning_rate` / `learning_rate_rot_head` | `1.0e-3` / `2.0e-3` | Dual-LR AdamW groups |
+| `source_training` | `lambda_rot_source` / `no_person_weight` | `0.15` / `0.25` | SSL weight & Class 0 balance |
+| `source_training` | `source_env` / `source_band` | `classroom` / `5GHz` | WiMANS source domain filter |
+| `adaptation` | `method` / `target_env` / `target_band` | `capa_fi` / `meeting_room` / `2.4GHz` | Adaptation method & target domain |
+| `adaptation` | `epochs` / `batch_size` / `learning_rate_backbone` | `30` / `32` / `5.0e-6` | Target adaptation schedule |
+| `adaptation` | `lambda_ent` / `lambda_div` / `lambda_rot` | `1.0` / `0.05` / `0.30` | Adaptation loss weights |
+| `adaptation` | `tau_conf` / `tau_thresh` / `tau_temp` / `ema_decay_beta` | `0.15` / `0.08` / `0.04` / `0.90` | Category mask parameters |
 
 ---
 
 ## 9. Directory Layout
 
-```
+```text
 CAPA-Fi/
-├── configs/
-│   └── default_config.yaml         # All system hyperparameters
+├── configs/default_config.yaml
 ├── checkpoints/
-│   ├── source_model.pt             # Best source training checkpoint
-│   ├── source_model_final.pt       # Final source training checkpoint
-│   └── adapted_model.pt            # Output of run_adaptation.py
+│   ├── source_model.pt
+│   ├── source_resume.pt
+│   └── adapted_model.pt
 ├── results/
-│   ├── benchmark_{protocol}.json   # Raw evaluation metrics
-│   ├── benchmark_{protocol}.png    # 2×2 evaluation subplot figure
-│   └── confusion_matrix_{protocol}.png
-├── splits/
-│   ├── source_split.csv            # Source domain annotation CSV
-│   └── target_split.csv            # Target domain annotation CSV
+│   ├── benchmark_{protocol}.json
+│   ├── benchmark_{protocol}.png
+│   ├── confusion_matrix_{protocol}.png
+│   ├── table_1_wimans.tex
+│   ├── table_2_mushotfi_comparison.tex
+│   ├── table_3_external_datasets.tex
+│   ├── benchmark_variables.tex
+│   └── adaptation_history.json
 ├── data/
-│   └── raw/WiMANS/                 # WiMANS .npy files
+│   ├── README.md
+│   └── raw/WiMANS/
 ├── docs/
-│   ├── ARCHITECTURE.md             # This file
-│   └── LEARNING_GUIDE.md           # Module-by-module learning walkthrough
+│   ├── ARCHITECTURE.md
+│   └── LEARNING_GUIDE.md
 ├── src/
-│   ├── dataset.py                  # MultiUserCSIDatasetWithPreprocessing
-│   ├── models/
-│   │   ├── backbone.py             # SpatialTemporalBackbone (CNN2D + BiLSTM)
-│   │   ├── classifier.py           # MultiSlotLinear (frozen during adaptation)
-│   │   ├── rotation_head.py        # BinaryRotationMLP (SSL head)
-│   │   ├── har_model.py            # HARModel (unified wrapper + checkpoint I/O)
-│   │   ├── matcher.py              # HungarianMatcher (no gradient)
-│   │   ├── losses.py               # MatchedCrossEntropyLoss, SourceTrainingLoss
-│   │   └── train_source.py         # Source pre-training script
-│   ├── adaptation/
-│   │   ├── confidence_masking.py   # compute_probs, w_i, γ_k, p_occ, CategoryMaskEngine
-│   │   ├── loss_engine.py          # CAPAFiLossEngine
-│   │   ├── trainer.py              # TargetAdaptationTrainer / CAPAFiAdaptationEngine
-│   │   ├── run_adaptation.py       # Adaptation runner CLI script
-│   │   └── mock_inputs.py          # MockHARModel for test/offline use
-│   ├── evaluation/
-│   │   ├── metrics.py              # Hungarian matching + all evaluation metrics
-│   │   └── benchmark.py            # Benchmark runner, visualisers, LaTeX exporter
-│   └── utils/
-│       ├── augmentation.py         # CSIAugmentor + individual augmentation functions
-│       └── download_data.py        # WiMANS auto-resume downloader
-├── tests/
-│   └── test_capa_fi.py             # Full test suite (unit + integration)
+│   ├── dataset.py
+│   ├── dataset_external.py
+│   ├── esp32_live_demo.py
+│   ├── models/{backbone,classifier,rotation_head,har_model,matcher,losses,train_source}.py
+│   ├── adaptation/{confidence_masking,loss_engine,trainer,run_adaptation,mock_inputs}.py
+│   ├── evaluation/{metrics,benchmark}.py
+│   └── utils/{augmentation,download_data}.py
+├── tests/test_capa_fi.py
 ├── requirements.txt
-├── README.md
-└── .gitignore
+└── README.md
 ```
 
 ---
 
 ## 10. Checkpoint-Based Execution Pipeline
 
-For fast iteration and CI pipelines, any phase can be resumed from an existing checkpoint without re-running prior phases.
-
-### Phase Checkpoints and Artifacts
-
 | Phase | Command | Reads | Writes |
 |---|---|---|---|
-| Data Download | `python -m src.utils.download_data` | Kaggle API | `data/raw/WiMANS/*.npy` |
-| Source Training | `python -m src.models.train_source` | `splits/source_split.csv` + `.npy` | `checkpoints/source_model.pt`, `source_model_final.pt` |
-| Target Adaptation | `python -m src.adaptation.run_adaptation` | `source_model.pt` + `splits/target_split.csv` + `.npy` | `checkpoints/adapted_model.pt`, `results/adaptation_history.json` |
-| Benchmark | `python -m src.evaluation.benchmark` | `adapted_model.pt` + `splits/target_split.csv` + `.npy` | `results/benchmark_{protocol}.json`, `.png` |
+| Data Download | `python -m src.utils.download_data` | Kaggle API | `data/raw/WiMANS/*.npy`, `annotation.csv` |
+| Source Training | `python -m src.models.train_source` | WiMANS `annotation.csv` + `.npy` | `checkpoints/source_model.pt`, `source_resume.pt` |
+| Target Adaptation | `python -m src.adaptation.run_adaptation` | `source_model.pt` + target `annotation.csv` + `.npy` | `checkpoints/adapted_model.pt`, `results/adaptation_history.json` |
+| Benchmark | `python -m src.evaluation.benchmark --all-protocols --export-latex` | `source_model.pt`, `adapted_model.pt`, held-out `target_test`, optional external dirs | `results/benchmark_{protocol}.json`, `.png`, `table_1..3.tex`, `benchmark_variables.tex` |
+| ESP32 Live Demo | `python -m src.esp32_live_demo --source-pkl checkpoints/source_model.pkl` | `.pkl` source model + ESP32 capture/stream | `checkpoints/esp32_adapted_model.pt` + live UI |
 
-### Skip-to-Adaptation (Source Checkpoint Available)
-
-```bash
-# Requires: checkpoints/source_model.pt
-python -m src.adaptation.run_adaptation
-python -m src.evaluation.benchmark --protocol partial_75
-```
-
-### Skip-to-Benchmark (Adapted Checkpoint Available)
-
-```bash
-# Requires: checkpoints/adapted_model.pt
-python -m src.evaluation.benchmark \
-    --protocol partial_75 \
-    --checkpoint checkpoints/adapted_model.pt \
-    --samples 64
-```
-
-### Smoke Test Pipeline (No Real Data, No GPU)
-
-All three stages automatically fall back to synthetic CSI tensors when `.npy` files are absent. This allows end-to-end pipeline validation in under 2 minutes on CPU:
-
-```bash
-# 1. Source training — 2 batches per epoch, 1 epoch (synthetic fallback)
-python -m src.models.train_source \
-    --config configs/default_config.yaml \
-    --epochs 1 \
-    --batch_size 4 \
-    --limit_batches 2
-
-# 2. Target adaptation — 5 epochs (synthetic fallback)
-python -m src.adaptation.run_adaptation
-
-# 3. Benchmark — 32 synthetic evaluation samples
-python -m src.evaluation.benchmark \
-    --protocol partial_75 \
-    --samples 32
-```
-
-> **Important**: Synthetic fallback results are statistically random and carry no meaningful performance information. Use only for pipeline validation.
-
-### Checkpoint File Formats
-
-**`checkpoints/source_model.pt`** (saved by `HARModel.save_checkpoint()`):
+### Loading Checkpoints Manually
 
 ```python
-{
-    "backbone":      OrderedDict,   # SpatialTemporalBackbone state_dict
-    "classifier":    OrderedDict,   # MultiSlotLinear state_dict
-    "rotation_head": OrderedDict,   # BinaryRotationMLP state_dict
-    "epoch":         int,           # Epoch number when saved
-    "optimizer":     OrderedDict,   # AdamW optimizer state (optional)
-    "config":        dict,          # YAML config at training time
-}
-```
-
-**`checkpoints/adapted_model.pt`** (saved by `TargetAdaptationTrainer.save_checkpoint()`):
-
-```python
-# Flat state_dict (torch.save(model.state_dict()))
-# Keys: backbone.cnn_blocks.0.conv.weight, ... classifier.fc.weight, ...
-```
-
-### Loading a Source Checkpoint Manually
-
-```python
-from src.models.har_model import HARModel
+import torch
 import yaml
+from src.models.har_model import HARModel
 
-with open("configs/default_config.yaml") as f:
+with open("configs/default_config.yaml", "r", encoding="utf-8") as f:
     config = yaml.safe_load(f)
 
 model = HARModel.from_config(config)
 ckpt = model.load_checkpoint("checkpoints/source_model.pt")
-print(f"Loaded epoch {ckpt['epoch']}")
-
-# Prepare for adaptation: freeze classifier, unfreeze backbone + rotation head
 model.freeze_classifier()
 model.unfreeze_backbone()
-```
-
-### Loading an Adapted Checkpoint for Evaluation
-
-```python
-import torch
-from src.models.har_model import HARModel
-from src.evaluation.metrics import evaluate_predictions
-
-model = HARModel(in_channels=3, num_slots=6, total_classes=7)
-state = torch.load("checkpoints/adapted_model.pt", map_location="cpu", weights_only=False)
-
-# Handle both flat and component-keyed checkpoint formats
-if "backbone" in state and isinstance(state["backbone"], dict):
-    model.load_checkpoint("checkpoints/adapted_model.pt")
-else:
-    model.load_state_dict(state, strict=False)
-
-model.eval()
 ```

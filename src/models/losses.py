@@ -34,9 +34,25 @@ class MatchedCrossEntropyLoss(nn.Module):
         matcher: HungarianMatcher instance (default: creates one)
     """
 
-    def __init__(self, matcher: Optional[HungarianMatcher] = None):
+    def __init__(
+        self,
+        matcher: Optional[HungarianMatcher] = None,
+        class_weights: Optional[torch.Tensor] = None,
+        no_person_weight: float = 0.25,
+        num_classes: int = 7,
+    ):
         super().__init__()
         self.matcher = matcher or HungarianMatcher()
+        if class_weights is not None:
+            weights = class_weights.detach().float().clone()
+            weights = weights / weights.mean().clamp(min=1e-8)
+        elif no_person_weight != 1.0:
+            weights = torch.ones(num_classes, dtype=torch.float32)
+            weights[0] = float(no_person_weight)
+            weights = weights / weights.mean().clamp(min=1e-8)
+        else:
+            weights = None
+        self.register_buffer("class_weights", weights)
 
     def forward(
         self,
@@ -74,9 +90,14 @@ class MatchedCrossEntropyLoss(nn.Module):
         matched_logits = logits[batch_idx, row_indices]                 # [B, M, K+1]
         matched_targets = target_slots[batch_idx, col_indices].long()   # [B, M]
 
+        weight = None
+        if self.class_weights is not None and self.class_weights.numel() == num_classes:
+            weight = self.class_weights.to(device=logits.device, dtype=logits.dtype)
+
         return F.cross_entropy(
             matched_logits.reshape(B * M, num_classes),
             matched_targets.reshape(B * M),
+            weight=weight,
         )
 
 
@@ -95,6 +116,9 @@ class SourceTrainingLoss(nn.Module):
         self,
         lambda_rot_source: float,
         matcher: Optional[HungarianMatcher] = None,
+        class_weights: Optional[torch.Tensor] = None,
+        no_person_weight: float = 0.25,
+        num_classes: int = 7,
     ):
         super().__init__()
 
@@ -105,7 +129,12 @@ class SourceTrainingLoss(nn.Module):
             )
 
         self.lambda_rot_source = lambda_rot_source
-        self.matched_ce = MatchedCrossEntropyLoss(matcher=matcher)
+        self.matched_ce = MatchedCrossEntropyLoss(
+            matcher=matcher,
+            class_weights=class_weights,
+            no_person_weight=no_person_weight,
+            num_classes=num_classes,
+        )
 
     def forward(
         self,

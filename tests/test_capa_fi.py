@@ -25,6 +25,7 @@ from torch.utils.data import DataLoader, TensorDataset
 # ─── Module imports ───────────────────────────────────────────────────────────
 from src.dataset import (
     MultiUserCSIDatasetWithPreprocessing,
+    build_wimans_source_df,
     extract_target_slots,
     map_activity_to_class,
     ACTIVITY_TO_CLASS,
@@ -119,13 +120,14 @@ class TestDatasetContract:
         assert slots.tolist() == [1, 2, 0, 0, 0, 0]
 
     def test_dataset_real_csv(self):
-        csv_path = "splits/source_split.csv"
-        if not os.path.isfile(csv_path):
-            pytest.skip("splits/source_split.csv not found")
+        try:
+            df = build_wimans_source_df("data/raw/WiMANS")
+        except FileNotFoundError:
+            pytest.skip("WiMANS annotation.csv not found")
 
         dataset = MultiUserCSIDatasetWithPreprocessing(
-            annotation_file=csv_path,
-            data_dir="data/processed/WiMANS",
+            data_dir="data/raw/WiMANS",
+            annotations_df=df,
             fixed_length=3000,
             num_slots=6,
             in_channels=3,
@@ -137,13 +139,14 @@ class TestDatasetContract:
         assert target_slots.dtype == torch.long
 
     def test_dataloader_batch_shapes(self):
-        csv_path = "splits/source_split.csv"
-        if not os.path.isfile(csv_path):
-            pytest.skip("splits/source_split.csv not found")
+        try:
+            df = build_wimans_source_df("data/raw/WiMANS")
+        except FileNotFoundError:
+            pytest.skip("WiMANS annotation.csv not found")
 
         dataset = MultiUserCSIDatasetWithPreprocessing(
-            annotation_file=csv_path,
-            data_dir="data/processed/WiMANS",
+            data_dir="data/raw/WiMANS",
+            annotations_df=df,
             fixed_length=3000,
             num_slots=6,
         )

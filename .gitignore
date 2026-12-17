@@ -48,13 +48,22 @@ wandb/
 .tensorboard/
 
 # CSI Dataset & Preprocessed Files (Strict Memory Isolation)
-data/
+data/*
+!data/README.md
+data/raw/
+data/processed/
+data/cache/
+splits/
+checkpoints/*.pt
+checkpoints/*.pth
+checkpoints/*.pkl
 *.npy
 *.npz
 *.dat
 *.mat
 *.h5
 *.hdf5
+*.zip
 
 # Experiment Results & Generated Figures
 results/
