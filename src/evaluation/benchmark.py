@@ -929,32 +929,11 @@ def load_har_model(
     if not ckpt_file.is_file() or ckpt_file.stat().st_size == 0:
         return model, False
 
-    try:
-        state = torch.load(str(ckpt_file), map_location=device, weights_only=False)
-        if isinstance(state, dict):
-            if "backbone" in state and isinstance(state["backbone"], dict):
-                combined = {}
-                for prefix in ["backbone", "classifier", "rotation_head"]:
-                    if prefix in state and isinstance(state[prefix], dict):
-                        for k, v in state[prefix].items():
-                            combined[f"{prefix}.{k}"] = v
-                if "classifier" in state:
-                    for k, v in state["classifier"].items():
-                        combined[f"slot_head.{k}"] = v
-                if "rotation_head" in state:
-                    for k, v in state["rotation_head"].items():
-                        combined[f"rot_head.{k}"] = v
-                model.load_state_dict(combined, strict=False)
-            elif "state_dict" in state:
-                model.load_state_dict(state["state_dict"], strict=False)
-            else:
-                model.load_state_dict(state, strict=False)
-            logger.info(f"Loaded weights from {checkpoint_path}")
-            return model, True
-    except Exception as e:
-        logger.warning(f"Could not load checkpoint weights from {checkpoint_path} ({e})")
-
-    return model, False
+    model.load_checkpoint(str(ckpt_file))
+    model.to(device)
+    model.eval()
+    logger.info(f"Loaded weights strictly from {checkpoint_path}")
+    return model, True
 
 
 def prepare_evaluation_data(

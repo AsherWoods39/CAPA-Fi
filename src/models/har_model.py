@@ -189,9 +189,26 @@ class HARModel(nn.Module):
 
         torch.save(checkpoint, path)
 
+    @staticmethod
+    def _sync_alias_keys(state: Dict[str, torch.Tensor], primary: str, alias: str) -> Dict[str, torch.Tensor]:
+        """Populate alias prefix keys only when flat state_dict saved one half of a shared submodule."""
+        out = dict(state)
+        has_primary = any(k.startswith(f"{primary}.") for k in out)
+        has_alias = any(k.startswith(f"{alias}.") for k in out)
+        if has_primary and not has_alias:
+            for k, v in state.items():
+                if k.startswith(f"{primary}."):
+                    out[f"{alias}.{k[len(primary) + 1:]}"] = v
+        elif has_alias and not has_primary:
+            for k, v in state.items():
+                if k.startswith(f"{alias}."):
+                    out[f"{primary}.{k[len(alias) + 1:]}"] = v
+        return out
+
     def load_checkpoint(self, path: str, load_optimizer=None):
         """
-        Load model checkpoint with separately-addressable component state dicts.
+        Strictly load model checkpoint supporting both nested component dicts
+        ({'backbone', 'classifier', 'rotation_head'}) and flat state_dict formats.
 
         Args:
             path: File path to load checkpoint from
@@ -201,10 +218,24 @@ class HARModel(nn.Module):
             checkpoint dict (for accessing epoch, config, etc.)
         """
         checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+        if not isinstance(checkpoint, dict):
+            raise TypeError(f"Expected dict checkpoint at {path}, got {type(checkpoint).__name__}")
 
-        self.backbone.load_state_dict(checkpoint["backbone"])
-        self.classifier.load_state_dict(checkpoint["classifier"])
-        self.rotation_head.load_state_dict(checkpoint["rotation_head"])
+        if any(k in checkpoint and isinstance(checkpoint[k], dict) for k in ("backbone", "classifier", "rotation_head")):
+            self.backbone.load_state_dict(checkpoint["backbone"], strict=True)
+            self.classifier.load_state_dict(checkpoint["classifier"], strict=True)
+            self.rotation_head.load_state_dict(checkpoint["rotation_head"], strict=True)
+        else:
+            if "state_dict" in checkpoint and isinstance(checkpoint["state_dict"], dict):
+                flat_state = checkpoint["state_dict"]
+            elif "model_state_dict" in checkpoint and isinstance(checkpoint["model_state_dict"], dict):
+                flat_state = checkpoint["model_state_dict"]
+            else:
+                flat_state = checkpoint
+
+            flat_state = self._sync_alias_keys(flat_state, "classifier", "slot_head")
+            flat_state = self._sync_alias_keys(flat_state, "rotation_head", "rot_head")
+            self.load_state_dict(flat_state, strict=True)
 
         if load_optimizer is not None and "optimizer" in checkpoint:
             load_optimizer.load_state_dict(checkpoint["optimizer"])

@@ -477,6 +477,34 @@ class TestHARModel:
         with torch.no_grad():
             torch.testing.assert_close(model(x)[0], m2(x)[0])
 
+    def test_checkpoint_flat_and_strict_loading(self, model, tmp_path):
+        from src.evaluation.benchmark import load_har_model
+
+        # 1. Flat state_dict saved directly
+        flat_path = str(tmp_path / "flat.pt")
+        torch.save(model.state_dict(), flat_path)
+        m2 = HARModel(in_channels=3, spatial_channels=[32, 64, 128],
+                      temporal_hidden_dim=128, temporal_layers=2, latent_dim=256,
+                      num_slots=6, total_classes=7, rot_hidden_dim=64, dropout=0.0)
+        m2.load_checkpoint(flat_path)
+        m3, ok = load_har_model(flat_path, device="cpu")
+        assert ok is True
+        x = torch.randn(1, 3, 3000, 30)
+        model.eval(); m2.eval(); m3.eval()
+        with torch.no_grad():
+            torch.testing.assert_close(model(x)[0], m2(x)[0])
+            torch.testing.assert_close(model(x)[0], m3(x)[0])
+
+        # 2. Mismatched keys must raise RuntimeError under strict=True
+        bad_path = str(tmp_path / "bad.pt")
+        bad_sd = dict(model.state_dict())
+        bad_sd["unexpected.weight"] = torch.zeros(1)
+        torch.save(bad_sd, bad_path)
+        with pytest.raises(RuntimeError):
+            m2.load_checkpoint(bad_path)
+        with pytest.raises(RuntimeError):
+            load_har_model(bad_path, device="cpu")
+
     def test_full_source_training_pipeline(self, model):
         """E2E: augment → rotation pair → forward → matched CE + rotation loss."""
         B = 2
@@ -720,6 +748,20 @@ class TestTargetAdaptationTrainer:
         trainer.save_checkpoint(path)
         assert Path(path).exists()
 
+    def test_trainer_rot_lr_and_har_model_nested_save(self, tmp_path):
+        har = HARModel(in_channels=3, spatial_channels=[32, 64, 128],
+                       temporal_hidden_dim=128, temporal_layers=2, latent_dim=256,
+                       num_slots=6, total_classes=7, rot_hidden_dim=64, dropout=0.0)
+        cfg = {**self.ADAPT_CONFIG, "learning_rate_backbone": 5.0e-5}
+        trainer = TargetAdaptationTrainer(model=har, config=cfg)
+        lrs = [pg["lr"] for pg in trainer.optimizer.param_groups]
+        assert lrs == pytest.approx([5.0e-5, 1.0e-4])
+
+        ckpt_path = str(tmp_path / "adapted_nested.pt")
+        trainer.save_checkpoint(ckpt_path)
+        loaded = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        assert {"backbone", "classifier", "rotation_head"}.issubset(loaded.keys())
+
     def test_multi_epoch_adapt_history(self, tmp_path):
         model = MockHARModel(channels=3, latent_dim=256, slots=2, total_classes=7)
         cfg = {**self.ADAPT_CONFIG, "epochs": 3}
@@ -874,7 +916,22 @@ class TestEvaluationBenchmark:
         if tex_path.exists():
             tex_path.unlink()
 
-        metrics = run_benchmark(protocol="partial_75", num_eval_samples=8)
+        src_ckpt = str(tmp_path / "source.pt")
+        adp_ckpt = str(tmp_path / "adapted.pt")
+        dummy_har = HARModel(
+            in_channels=3, spatial_channels=[32, 64, 128],
+            temporal_hidden_dim=128, temporal_layers=2, latent_dim=256,
+            num_slots=6, total_classes=7, rot_hidden_dim=64, dropout=0.0,
+        )
+        dummy_har.save_checkpoint(src_ckpt, epoch=1)
+        dummy_har.save_checkpoint(adp_ckpt, epoch=1)
+
+        metrics = run_benchmark(
+            protocol="partial_75",
+            num_eval_samples=8,
+            model_checkpoint=adp_ckpt,
+            source_checkpoint=src_ckpt,
+        )
         assert "slot_wise_accuracy" in metrics
         assert "occupancy_mae" in metrics
         assert Path("results/benchmark_partial_75.json").exists()

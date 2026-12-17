@@ -360,7 +360,10 @@ Enable **Accelerator: GPU T4/P100** and **Internet** in the Kaggle notebook sett
 ```python
 !git clone https://github.com/<your-username>/CAPA-Fi.git /kaggle/working/CAPA-Fi
 %cd /kaggle/working/CAPA-Fi
+!pip install -q -r requirements.txt
 !pip install -q huggingface_hub pyyaml scipy
+!mkdir -p data/raw/WiMANS
+!ln -sf /kaggle/input/wimans/* data/raw/WiMANS/
 ```
 
 ### 2. Attach WiMANS Dataset
@@ -374,14 +377,19 @@ Run this cell inside your Kaggle notebook to pull only the simultaneous multi-su
 
 ```python
 !pip install -q huggingface_hub
-from huggingface_hub import snapshot_download
+from huggingface_hub import HfApi, snapshot_download
 
-# Downloads only Dataset-2 (simultaneous multi-subject) CSI traces
+api = HfApi()
+files = api.list_repo_files("foysalhaque/CSI-BFI-HAR-Dataset", repo_type="dataset")
+print("Top-level folders:", sorted({f.split("/")[0] for f in files if "/" in f}))
+
+# Download only the CSI/ folders (skip BFI/ to save disk space)
+# Replace HAR-7..HAR-12 if you want a specific subset
 snapshot_download(
     repo_id="foysalhaque/CSI-BFI-HAR-Dataset",
     repo_type="dataset",
-    allow_patterns=["Dataset-2/*/CSI/*"],
-    local_dir="/kaggle/working/data/raw/CSI-BFI-HAR"
+    allow_patterns=["HAR-*/CSI/*"],
+    local_dir="/kaggle/working/data/raw/CSI-BFI-HAR",
 )
 ```
 
@@ -404,6 +412,7 @@ snapshot_download(
 
 ```python
 !python -m src.evaluation.benchmark --all-protocols --export-latex \
+    --mushotfi-slot-acc <SLOT_ACC> --mushotfi-occ-mae <OCC_MAE> --mushotfi-macro-f1 <MACRO_F1> \
     --ehunam-dir /kaggle/input/<your-ehunam-npy-folder> \
     --csibfi-dir /kaggle/working/data/raw/CSI-BFI-HAR
 ```

@@ -89,7 +89,8 @@ adaptation:
   freeze_classifier: true # Strictly enforces requires_grad = False on g_θ
   epochs: 30
   batch_size: 32
-  learning_rate_backbone: 5.0e-6 # Conservative LR (5e-6) prevents backbone collapse & feature overwriting
+  learning_rate_backbone: 5.0e-5 # Enables measurable boundary adaptation without feature collapse
+  learning_rate_rot_head: 1.0e-4 # 2x backbone LR so rotation SSL moves off ln(2) ≈ 0.693
   weight_decay: 1.0e-4
   optimizer: "AdamW"
 

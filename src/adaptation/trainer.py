@@ -73,14 +73,38 @@ class TargetAdaptationTrainer:
             for param in model.rot_head.parameters():
                 param.requires_grad = True
         
-        # Optimizer on TRAINABLE parameters only
-        trainable = list(filter(lambda p: p.requires_grad, model.parameters()))
-        lr = float(config.get("learning_rate_backbone", config.get("lr", 1.0e-4)))
+        # Optimizer on TRAINABLE parameters only (deduplicating alias modules like rot_head/rotation_head)
+        lr = float(config.get("learning_rate_backbone", config.get("lr", 5.0e-5)))
+        rot_lr = float(config.get("learning_rate_rot_head", lr * 2.0))
         weight_decay = float(config.get("weight_decay", 1.0e-4))
+
+        rot_module = getattr(model, "rot_head", getattr(model, "rotation_head", None))
+        rot_param_ids = (
+            {id(p) for p in rot_module.parameters() if p.requires_grad}
+            if rot_module is not None
+            else set()
+        )
+        base_params = []
+        rot_params = []
+        seen_ids = set()
+        for param in model.parameters():
+            if not param.requires_grad or id(param) in seen_ids:
+                continue
+            seen_ids.add(id(param))
+            if id(param) in rot_param_ids:
+                rot_params.append(param)
+            else:
+                base_params.append(param)
+
+        param_groups = []
+        if base_params:
+            param_groups.append({"params": base_params, "lr": lr})
+        if rot_params:
+            param_groups.append({"params": rot_params, "lr": rot_lr})
+
         self.optimizer = torch.optim.AdamW(
-            trainable,
-            lr=lr,
-            weight_decay=weight_decay
+            param_groups,
+            weight_decay=weight_decay,
         )
         
         # Adaptation method & ablation toggles
@@ -342,10 +366,13 @@ class TargetAdaptationTrainer:
         return history
     
     def save_checkpoint(self, path: str):
-        """Persists model state dict to disk."""
+        """Persists model checkpoint in nested HARModel format when supported, else flat state_dict."""
         target_path = Path(path)
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(self.model.state_dict(), str(target_path))
+        if hasattr(self.model, "save_checkpoint") and callable(self.model.save_checkpoint):
+            self.model.save_checkpoint(str(target_path))
+        else:
+            torch.save(self.model.state_dict(), str(target_path))
         print(f"[Checkpoint saved] -> {target_path}")
     
     def verify_classifier_frozen(self, state_before: dict) -> bool:

@@ -172,17 +172,8 @@ def load_or_create_model(config: dict, source_checkpoint: str = None) -> torch.n
         )
     
     if checkpoint_path.exists():
-        try:
-            ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
-            if isinstance(ckpt, dict) and "backbone" in ckpt and isinstance(ckpt["backbone"], dict):
-                model.load_checkpoint(str(checkpoint_path))
-            elif isinstance(ckpt, dict) and "state_dict" in ckpt:
-                model.load_state_dict(ckpt["state_dict"], strict=False)
-            else:
-                model.load_state_dict(ckpt, strict=False)
-            print(f"[Model Engine] Ingested source HARModel checkpoint from {checkpoint_path}")
-        except Exception as e:
-            print(f"[Model Engine] Warning: Could not load {checkpoint_path} ({e}). Using initialized HARModel.")
+        model.load_checkpoint(str(checkpoint_path))
+        print(f"[Model Engine] Ingested source HARModel checkpoint strictly from {checkpoint_path}")
     else:
         print(f"[Model Engine] Note: {checkpoint_path} not found. Using freshly initialized HARModel.")
         
@@ -196,6 +187,7 @@ def main():
     parser.add_argument("--batch_size", type=int, default=None, help="Override adaptation batch size")
     parser.add_argument("--limit_batches", type=int, default=None, help="Optional max batches per epoch")
     parser.add_argument("--checkpoint", type=str, default=None, help="Optional source checkpoint path")
+    parser.add_argument("--lr", type=float, default=None, help="Override adaptation backbone LR (sets rot_head LR to 2x)")
     args = parser.parse_args()
 
     print("==================================================================")
@@ -206,7 +198,12 @@ def main():
     cfg = load_full_config(Path(args.config))
     if args.batch_size is not None:
         cfg["batch_size"] = args.batch_size
-    print(f"[Config] Method: {cfg.get('method')} | Backbone LR: {cfg.get('learning_rate_backbone')}")
+    if args.lr is not None:
+        cfg["learning_rate_backbone"] = float(args.lr)
+        cfg["learning_rate_rot_head"] = float(args.lr) * 2.0
+    backbone_lr = float(cfg.get("learning_rate_backbone", 5.0e-5))
+    rot_lr = float(cfg.get("learning_rate_rot_head", backbone_lr * 2.0))
+    print(f"[Config] Method: {cfg.get('method')} | Backbone LR: {backbone_lr} | RotHead LR: {rot_lr}")
     print(f"[Config] Dynamic Category Filtering: {cfg.get('enable_category_filtering')} | Occupancy: {cfg.get('enable_occupancy_weighting')}")
     
     # 2. Ingest Target DataLoader (70% target_adapt sessions only)
@@ -218,9 +215,12 @@ def main():
     # 4. Instantiate Adaptation Engine
     trainer = CAPAFiAdaptationEngine(model=model, config=cfg)
     
-    # 5. Snapshot classifier state before adaptation
+    # 5. Snapshot classifier and backbone states before adaptation
     state_before = {
         name: p.clone().detach().cpu() for name, p in model.slot_head.named_parameters()
+    }
+    backbone_before = {
+        name: p.clone().detach().cpu() for name, p in model.backbone.named_parameters()
     }
     
     # 6. Execute Multi-Epoch Adaptation Loop
@@ -237,10 +237,21 @@ def main():
         limit_batches=args.limit_batches,
     )
     
-    # 7. Verification Gate: Classifier Invariance Invariant
+    # 7. Verification Gate: Classifier Invariance & Backbone Weight Delta
     print("\n---------------- Verification Gate ----------------")
     is_frozen = trainer.verify_classifier_frozen(state_before)
     assert is_frozen, "CRITICAL ERROR: Classifier head weights diverged during adaptation!"
+
+    max_backbone_weight_diff = max(
+        (p.detach().cpu() - backbone_before[name]).abs().max().item()
+        for name, p in model.backbone.named_parameters()
+    )
+    print(f"[Verification] max_backbone_weight_diff = {max_backbone_weight_diff:.6e}")
+    if max_backbone_weight_diff < 1e-3:
+        print(
+            f"[WARNING] Stalled adaptation detected: max_backbone_weight_diff "
+            f"({max_backbone_weight_diff:.3e}) < 1.0e-3. Consider increasing --lr."
+        )
     
     print("\n[SUCCESS] Adaptation completed successfully!")
     print(f"  - Final Total Loss: {history['loss_total'][-1]:.4f}")
