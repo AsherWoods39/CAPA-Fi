@@ -938,7 +938,11 @@ def load_har_model(
 
 def prepare_evaluation_data(
     protocol: str = "partial_75",
-    num_eval_samples: int = 64,
+    num_eval_samples: int = 0,
+    raw_data_dir: Optional[str] = None,
+    target_env: str = "meeting_room",
+    target_band: str = "2.4GHz",
+    seed: int = 42,
 ) -> Tuple[Union[DataLoader, Tuple[torch.Tensor, torch.Tensor]], bool, List[int]]:
     """
     Prepares target domain test data filtered to protocol's active activity classes.
@@ -951,9 +955,12 @@ def prepare_evaluation_data(
     else:
         valid_classes = [1, 2, 3, 4, 5, 6]  # closed_set
 
-    raw_dir = Path("data/raw/WiMANS")
-    proc_dir = Path("data/processed/WiMANS")
-    chosen_dir = proc_dir if _has_npy_files(proc_dir) else raw_dir
+    if raw_data_dir:
+        chosen_dir = Path(raw_data_dir)
+    else:
+        raw_dir = Path("data/raw/WiMANS")
+        proc_dir = Path("data/processed/WiMANS")
+        chosen_dir = proc_dir if _has_npy_files(proc_dir) else raw_dir
 
     real_data_available = _has_npy_files(chosen_dir)
 
@@ -961,11 +968,11 @@ def prepare_evaluation_data(
         try:
             filtered_df = build_wimans_target_df(
                 raw_data_dir=chosen_dir,
-                target_env="meeting_room",
-                target_band="2.4GHz",
+                target_env=target_env,
+                target_band=target_band,
                 num_slots=6,
             )
-            _, test_df = split_by_session(filtered_df, val_ratio=0.30, seed=42)
+            _, test_df = split_by_session(filtered_df, val_ratio=0.30, seed=int(seed))
             test_sessions = test_df["label"].astype(str).map(_extract_session_id).nunique()
             logger.info(
                 f"Held-out target_test split ({protocol}): {len(test_df)} rows across {test_sessions} sessions "
@@ -991,19 +998,23 @@ def prepare_evaluation_data(
                 allowed_strings.update(valid_activity_map.get(cls, set()))
 
             act_cols = [c for c in ds.annotations.columns if "activity" in c]
-            # Pre-build set of available file stems (one glob, not 11k individual .exists() calls)
-            existing_stems = {p.stem for p in ds.data_dir.glob("*.npy")}
+            # Pre-build set of available file stems across root and WiMANS subdirectories
+            existing_stems = set()
+            for sub in ("", "wifi_csi/amp", "amp", "csi"):
+                sub_dir = ds.data_dir / sub if sub else ds.data_dir
+                if sub_dir.is_dir():
+                    existing_stems.update(p.stem for p in sub_dir.glob("*.npy"))
             eval_indices = []
             for idx, row in ds.annotations.iterrows():
                 row_acts = {
-                    str(row[c]).strip().lower()
+                    str(row[c]).strip().lower().replace("-", "_").replace(" ", "_")
                     for c in act_cols
                     if pd.notna(row[c]) and str(row[c]).strip() != ""
                 }
                 sample_name = str(row["label"])
                 if row_acts.issubset(allowed_strings) and sample_name in existing_stems:
                     eval_indices.append(idx)
-                    if len(eval_indices) >= num_eval_samples:
+                    if num_eval_samples > 0 and len(eval_indices) >= num_eval_samples:
                         break
 
             if len(eval_indices) > 0:
@@ -1014,7 +1025,7 @@ def prepare_evaluation_data(
             logger.warning(f"Could not load real target dataset ({e}); using synthetic fallback.")
 
     # Fallback: Synthetic evaluation batch
-    B = num_eval_samples
+    B = num_eval_samples if num_eval_samples > 0 else 64
     x_test = torch.randn(B, 3, 3000, 30)
     target_slots = torch.zeros(B, 6, dtype=torch.long)
     for b in range(B):
@@ -1088,6 +1099,7 @@ def _evaluate_external_dataset(
     adapted_model: HARModel,
     adapted_loaded: bool,
     num_eval_samples: int,
+    device: str = "cpu",
 ) -> Dict[str, Optional[Dict[str, Any]]]:
     """
     Evaluate Source-only and CAPA-Fi on an external dataset directory without synthetic fallback.
@@ -1114,7 +1126,7 @@ def _evaluate_external_dataset(
     ext_loader = DataLoader(ds, batch_size=min(32, max(1, len(ds))), shuffle=False)
 
     src_metrics = (
-        evaluate_model_on_data(source_model, ext_loader, is_dataloader=True, valid_classes=None)[0]
+        evaluate_model_on_data(source_model, ext_loader, is_dataloader=True, valid_classes=None, device=device)[0]
         if source_loaded
         else _empty_metrics()
     )
@@ -1122,7 +1134,7 @@ def _evaluate_external_dataset(
         logger.warning(f"[{dataset_name}] Source checkpoint missing; recording '--' for Source-only.")
 
     capa_metrics = (
-        evaluate_model_on_data(adapted_model, ext_loader, is_dataloader=True, valid_classes=None)[0]
+        evaluate_model_on_data(adapted_model, ext_loader, is_dataloader=True, valid_classes=None, device=device)[0]
         if adapted_loaded
         else _empty_metrics()
     )
@@ -1168,13 +1180,16 @@ def run_benchmark(
     all_protocols: bool = False,
     model_checkpoint: Optional[str] = None,
     source_checkpoint: Optional[str] = None,
-    num_eval_samples: int = 64,
+    num_eval_samples: int = 0,
     export_latex: bool = False,
     mushotfi_slot_acc: Optional[float] = None,
     mushotfi_occ_mae: Optional[float] = None,
     mushotfi_macro_f1: Optional[float] = None,
     ehunam_dir: Optional[str] = None,
     csibfi_dir: Optional[str] = None,
+    raw_data_dir: Optional[str] = None,
+    ehunam_checkpoint: Optional[str] = None,
+    csibfi_checkpoint: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Execute benchmark evaluation on real evaluated models and produce:
@@ -1190,8 +1205,15 @@ def run_benchmark(
     eval_cfg = cfg.get("evaluation", {}) if isinstance(cfg, dict) else {}
     data_cfg = cfg.get("data", {}) if isinstance(cfg, dict) else {}
 
+    adapt_cfg = cfg.get("adaptation", {}) if isinstance(cfg, dict) else {}
+    sys_cfg = cfg.get("system", {}) if isinstance(cfg, dict) else {}
+    raw_device = str(sys_cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
+    device = raw_device if (not raw_device.startswith("cuda") or torch.cuda.is_available()) else "cpu"
+    seed = int(sys_cfg.get("seed", 42))
+    target_env = adapt_cfg.get("target_env", "meeting_room")
+    target_band = adapt_cfg.get("target_band", "2.4GHz")
+    resolved_raw_dir = raw_data_dir or data_cfg.get("raw_data_dir")
     src_ckpt = source_checkpoint or "checkpoints/source_model.pt"
-    adapted_ckpt = model_checkpoint or "checkpoints/adapted_model.pt"
 
     protocols_to_run = ["closed_set", "partial_75", "partial_50"] if all_protocols else [protocol]
     table_1_wimans: Dict[str, Dict[str, Optional[Dict[str, Any]]]] = {
@@ -1220,23 +1242,68 @@ def run_benchmark(
     primary_matched_targets = None
     primary_comparisons: Dict[str, Dict[str, Any]] = {}
 
-    # Load models (no fabricated fallback if missing)
+    def _resolve_protocol_ckpt(proto: str) -> str:
+        if model_checkpoint:
+            return model_checkpoint
+        proto_ckpt = Path(f"checkpoints/adapted_{proto}.pt")
+        if proto_ckpt.exists():
+            return str(proto_ckpt)
+        if not all_protocols and Path("checkpoints/adapted_model.pt").exists():
+            logger.warning(f"Protocol checkpoint '{proto_ckpt}' missing; falling back to 'checkpoints/adapted_model.pt'.")
+            return "checkpoints/adapted_model.pt"
+        return str(proto_ckpt)
+
+    def _warn_if_protocol_mismatch(ckpt_path: str, expected_proto: str) -> None:
+        try:
+            raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        except TypeError:
+            raw = torch.load(ckpt_path, map_location="cpu")
+        except Exception:
+            return
+        meta = raw.get("adaptation_meta") if isinstance(raw, dict) else None
+        if isinstance(meta, dict) and meta.get("protocol") and meta["protocol"] != expected_proto:
+            logger.warning(
+                f"Checkpoint '{ckpt_path}' was adapted for protocol '{meta['protocol']}', "
+                f"not '{expected_proto}'!"
+            )
+
+    # Load source model once; load target-adapted checkpoint separately per protocol
     source_model, source_loaded = load_har_model(src_ckpt)
-    adapted_model, adapted_loaded = load_har_model(adapted_ckpt)
     if not source_loaded:
         logger.warning(f"Source checkpoint '{src_ckpt}' missing or unreadable; Source-only cells will show '--'.")
-    if not adapted_loaded:
-        logger.warning(f"Adapted checkpoint '{adapted_ckpt}' missing or unreadable; CAPA-Fi cells will show '--'.")
 
+    eval_meta: Dict[str, Dict[str, Any]] = {}
     for p in protocols_to_run:
+        proto_ckpt = _resolve_protocol_ckpt(p)
+        adapted_model, adapted_loaded = load_har_model(proto_ckpt)
+        if not adapted_loaded:
+            logger.warning(f"Adapted checkpoint '{proto_ckpt}' missing or unreadable; CAPA-Fi ({p}) will show '--'.")
+        else:
+            _warn_if_protocol_mismatch(proto_ckpt, p)
+
         eval_data, is_loader, valid_classes = prepare_evaluation_data(
-            protocol=p, num_eval_samples=num_eval_samples
+            protocol=p,
+            num_eval_samples=num_eval_samples,
+            raw_data_dir=resolved_raw_dir,
+            target_env=target_env,
+            target_band=target_band,
+            seed=seed,
         )
+        n_eval = int(len(eval_data.dataset) if is_loader else eval_data[0].shape[0])
+        eval_meta[p] = {
+            "source_checkpoint": src_ckpt if source_loaded else None,
+            "adapted_checkpoint": proto_ckpt if adapted_loaded else None,
+            "is_real_data": bool(is_loader),
+            "num_eval_samples_used": n_eval,
+            "valid_classes": valid_classes,
+            "device": device,
+        }
+        logger.info(f"[{p}] Evaluating {n_eval} samples (real={is_loader}, device={device}, adapted_ckpt={proto_ckpt})")
 
         # 1. Source-only evaluation
         if source_loaded:
             src_metrics, src_preds, src_targets = evaluate_model_on_data(
-                source_model, eval_data, is_loader, valid_classes=valid_classes
+                source_model, eval_data, is_loader, valid_classes=valid_classes, device=device
             )
         else:
             src_metrics, src_preds, src_targets = _empty_metrics(), None, None
@@ -1244,7 +1311,7 @@ def run_benchmark(
         # 2. CAPA-Fi evaluation
         if adapted_loaded:
             capa_metrics, preds, targets = evaluate_model_on_data(
-                adapted_model, eval_data, is_loader, valid_classes=valid_classes
+                adapted_model, eval_data, is_loader, valid_classes=valid_classes, device=device
             )
         else:
             capa_metrics = _empty_metrics()
@@ -1271,6 +1338,20 @@ def run_benchmark(
     resolved_ehunam_dir = ehunam_dir or eval_cfg.get("ehunam_dir") or data_cfg.get("ehunam_dir")
     resolved_csibfi_dir = csibfi_dir or eval_cfg.get("csibfi_dir") or data_cfg.get("csibfi_dir")
 
+    def _load_external_adapted(ckpt_arg: Optional[str], default_stem: str, ds_name: str):
+        default_path = Path(f"checkpoints/adapted_{default_stem}.pt")
+        cand = ckpt_arg or (str(default_path) if default_path.exists() else None)
+        if not cand:
+            logger.warning(f"[{ds_name}] No dataset-specific adapted checkpoint ({default_path}) provided; CAPA-Fi will show '--'.")
+            return source_model, False
+        ext_model, ext_ok = load_har_model(cand)
+        if not ext_ok:
+            logger.warning(f"[{ds_name}] Adapted checkpoint '{cand}' missing or unreadable; CAPA-Fi will show '--'.")
+        return ext_model, ext_ok
+
+    ehunam_model, ehunam_adapted_ok = _load_external_adapted(ehunam_checkpoint, "ehunam", "EHUNAM") if resolved_ehunam_dir else (source_model, False)
+    csibfi_model, csibfi_adapted_ok = _load_external_adapted(csibfi_checkpoint, "csibfi", "CSI-BFI-HAR") if resolved_csibfi_dir else (source_model, False)
+
     table_3_external: Dict[str, Dict[str, Optional[Dict[str, Any]]]] = {
         "WiMANS (Target)": {
             "Source-only": table_1_wimans[wimans_target_key]["Source-only"],
@@ -1282,9 +1363,10 @@ def run_benchmark(
             loader_fn=ExternalCSIDataset.from_ehunam,
             source_model=source_model,
             source_loaded=source_loaded,
-            adapted_model=adapted_model,
-            adapted_loaded=adapted_loaded,
+            adapted_model=ehunam_model,
+            adapted_loaded=ehunam_adapted_ok,
             num_eval_samples=num_eval_samples,
+            device=device,
         ),
         "CSI-BFI-HAR": _evaluate_external_dataset(
             dataset_name="CSI-BFI-HAR",
@@ -1292,9 +1374,10 @@ def run_benchmark(
             loader_fn=ExternalCSIDataset.from_csi_bfi_har,
             source_model=source_model,
             source_loaded=source_loaded,
-            adapted_model=adapted_model,
-            adapted_loaded=adapted_loaded,
+            adapted_model=csibfi_model,
+            adapted_loaded=csibfi_adapted_ok,
             num_eval_samples=num_eval_samples,
+            device=device,
         ),
     }
 
@@ -1309,6 +1392,8 @@ def run_benchmark(
     with open(results_path, "w", encoding="utf-8") as f:
         export_payload = {
             "protocol": protocol,
+            "num_eval_samples_cap": int(num_eval_samples),
+            "eval_meta": eval_meta,
             "comparison": primary_comparisons,
             "table_1_wimans": table_1_wimans,
             "table_2_mushotfi_comparison": table_2_mushotfi,
@@ -1377,8 +1462,8 @@ def main():
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default="checkpoints/adapted_model.pt",
-        help="Path to adapted CAPA-Fi model checkpoint",
+        default=None,
+        help="Optional explicit adapted checkpoint (default: checkpoints/adapted_<protocol>.pt per protocol)",
     )
     parser.add_argument(
         "--source-checkpoint",
@@ -1389,8 +1474,8 @@ def main():
     parser.add_argument(
         "--samples",
         type=int,
-        default=64,
-        help="Number of evaluation samples",
+        default=0,
+        help="Max evaluation samples per split (0 = all eligible held-out rows)",
     )
     parser.add_argument(
         "--mushotfi-slot-acc",
@@ -1423,6 +1508,24 @@ def main():
         help="Optional root directory for CSI-BFI-HAR external dataset (.npy files)",
     )
     parser.add_argument(
+        "--raw-data-dir",
+        type=str,
+        default=None,
+        help="Override WiMANS directory (e.g. /kaggle/input/datasets/shuokanghuang/wimans)",
+    )
+    parser.add_argument(
+        "--ehunam-checkpoint",
+        type=str,
+        default=None,
+        help="Optional EHUNAM-adapted checkpoint (default: checkpoints/adapted_ehunam.pt if present)",
+    )
+    parser.add_argument(
+        "--csibfi-checkpoint",
+        type=str,
+        default=None,
+        help="Optional CSI-BFI-HAR-adapted checkpoint (default: checkpoints/adapted_csibfi.pt if present)",
+    )
+    parser.add_argument(
         "--export-latex",
         action="store_true",
         default=False,
@@ -1443,6 +1546,9 @@ def main():
         source_checkpoint=args.source_checkpoint,
         num_eval_samples=args.samples,
         export_latex=args.export_latex,
+        raw_data_dir=args.raw_data_dir,
+        ehunam_checkpoint=args.ehunam_checkpoint,
+        csibfi_checkpoint=args.csibfi_checkpoint,
         mushotfi_slot_acc=args.mushotfi_slot_acc,
         mushotfi_occ_mae=args.mushotfi_occ_mae,
         mushotfi_macro_f1=args.mushotfi_macro_f1,
