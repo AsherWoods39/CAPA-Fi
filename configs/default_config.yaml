@@ -87,17 +87,18 @@ adaptation:
   target_env: "meeting_room" # WiMANS annotation.csv target environment filter
   target_band: "2.4GHz" # WiMANS annotation.csv target Wi-Fi band filter
   freeze_classifier: true # Strictly enforces requires_grad = False on g_θ
-  epochs: 30
+  epochs: 20
+  rot_warmup_epochs: 2 # Rot-head-only warmup on frozen backbone features before joint adaptation
   batch_size: 32
-  learning_rate_backbone: 5.0e-5 # Enables measurable boundary adaptation without feature collapse
-  learning_rate_rot_head: 1.0e-4 # 2x backbone LR so rotation SSL moves off ln(2) ≈ 0.693
+  learning_rate_backbone: 3.0e-5 # Enables smooth target alignment without feature collapse
+  learning_rate_rot_head: 6.0e-5 # 2x backbone LR so rotation SSL adapts cleanly
   weight_decay: 1.0e-4
   optimizer: "AdamW"
 
   # Loss Formulation Hyperparameters
   lambda_ent: 1.0 # Conditional entropy weight (promotes sharp predictions)
-  lambda_div: 0.05 # Lower diversity weight to prevent forced uniform collapse
-  lambda_rot: 0.30 # Auxiliary rotation SSL weight
+  lambda_div: 0.5 # Soft-masked marginal diversity weight over all K+1 classes
+  lambda_rot: 0.15 # Auxiliary rotation SSL weight
   grad_clip_norm: 1.0 # Max gradient L2 norm for backbone + rot_head (0 = disabled)
 
   # Multi-User Occupancy Gating
@@ -105,8 +106,8 @@ adaptation:
 
   # Category-Aware Dynamic Filtering Mask (γ_k)
   enable_category_filtering: true # Novel CAPA-Fi negative-transfer mitigation
-  tau_conf: 0.15 # Lower confidence threshold enables early pseudo-evidence updates
-  tau_thresh: 0.08 # Increased presence threshold to correctly filter absent classes (gamma_k = 0)
+  tau_conf: 0.35 # Slot occupancy probability cutoff (p_act >= tau_conf) for EMA mask updates
+  tau_thresh: 0.05 # Presence threshold filtering absent classes (gamma_k -> 0)
   tau_temp: 0.04 # Sigmoidal mask temperature parameter
   ema_decay_beta: 0.90 # Exponential moving average smoothing factor
 

@@ -76,6 +76,7 @@ class TargetAdaptationTrainer:
         # Optimizer on TRAINABLE parameters only (deduplicating alias modules like rot_head/rotation_head)
         lr = float(config.get("learning_rate_backbone", config.get("lr", 5.0e-5)))
         rot_lr = float(config.get("learning_rate_rot_head", lr * 2.0))
+        self.rot_lr = rot_lr
         weight_decay = float(config.get("weight_decay", 1.0e-4))
 
         rot_module = getattr(model, "rot_head", getattr(model, "rotation_head", None))
@@ -140,6 +141,15 @@ class TargetAdaptationTrainer:
         ).to(self.device)
         
         self.last_epoch_metrics: Dict[str, float] = {}
+
+    @staticmethod
+    def _extract_x_target(batch: Any) -> torch.Tensor:
+        """Unpack target input tensor regardless of DataLoader batch schema."""
+        if isinstance(batch, (list, tuple)):
+            return batch[0]
+        if isinstance(batch, dict):
+            return batch.get("x", batch.get("x_csi", batch.get("x_target")))
+        return batch
     
     def adapt_epoch(
         self,
@@ -171,15 +181,7 @@ class TargetAdaptationTrainer:
         batch_count = 0
         
         for batch_idx, batch in enumerate(target_loader):
-            # Unpack target input tensor regardless of DataLoader schema
-            if isinstance(batch, (list, tuple)):
-                x_target = batch[0]
-            elif isinstance(batch, dict):
-                x_target = batch.get("x", batch.get("x_csi", batch.get("x_target")))
-            else:
-                x_target = batch
-            
-            x_target = x_target.to(self.device)
+            x_target = self._extract_x_target(batch).to(self.device)
             
             # Subcarrier-axis frequency inversion (dims=[-1] only).
             # We deliberately avoid flipping the temporal axis (dims=[-2]) because
@@ -189,7 +191,7 @@ class TargetAdaptationTrainer:
             # while remaining a valid self-supervised pretext task.
             x_target_180 = torch.flip(x_target, dims=[-1])
             
-            # Forward passes + loss under CUDA AMP (no-op on CPU)
+            # Forward passes under CUDA AMP (no-op on CPU); loss computed strictly in float32
             with torch.amp.autocast("cuda", enabled=self.use_amp):
                 # Forward pass: original
                 logits, z = self.model(x_target)
@@ -202,43 +204,43 @@ class TargetAdaptationTrainer:
                     _, z_180 = self.model(x_target_180)
                 rot_logits_180 = self.model.forward_rotation(z_180)
                 
-                logits_fp32 = logits.float()
-                probs_fp32 = compute_probs(logits_fp32)
-                if hasattr(self.mask_engine, "update_mask"):
-                    gamma_k, mean_conf = self.mask_engine.update_mask(logits_fp32)
-                    w_i = compute_sample_confidence(probs_fp32, tau_conf=self.tau_conf)
-                    p_occ = compute_occupancy(probs_fp32)
-                else:
-                    w_i, gamma_k, p_occ = compute_weights_and_masks(
-                        logits_fp32, self.mask_engine, tau_conf=self.tau_conf
-                    )
-                    mean_conf = w_i.mean()
-                
-                # Apply ablation / baseline overrides if specified
-                if not self.enable_category_filtering:
-                    gamma_k = torch.ones_like(gamma_k)
-                if not self.enable_occupancy:
-                    p_occ = torch.ones_like(p_occ)
-                
-                # Format rotation SSL inputs
-                B = rot_logits_0.shape[0]
-                rot_logits = torch.cat([rot_logits_0, rot_logits_180], dim=0)
-                rot_targets = torch.cat([
-                    torch.zeros(B, dtype=torch.long, device=rot_logits_0.device),
-                    torch.ones(B, dtype=torch.long, device=rot_logits_180.device),
-                ], dim=0)
-                
-                # Compute loss
-                loss_dict = self.loss_engine(
-                    logits=logits,
-                    rot_logits=rot_logits,
-                    rot_targets=rot_targets,
-                    category_mask=gamma_k,
-                    occupancy_weight=p_occ if self.enable_occupancy else None,
-                    confidence_weight=w_i if self.enable_confidence_weighting else None,
+            logits_fp32 = logits.float()
+            probs_fp32 = compute_probs(logits_fp32)
+            if hasattr(self.mask_engine, "update_mask"):
+                gamma_k, mean_conf = self.mask_engine.update_mask(logits_fp32)
+                w_i = compute_sample_confidence(probs_fp32, tau_conf=self.tau_conf)
+                p_occ = compute_occupancy(probs_fp32)
+            else:
+                w_i, gamma_k, p_occ = compute_weights_and_masks(
+                    logits_fp32, self.mask_engine, tau_conf=self.tau_conf
                 )
-                
-                total_loss_val = loss_dict.get("loss_total", loss_dict["loss"])
+                mean_conf = w_i.mean()
+            
+            # Apply ablation / baseline overrides if specified
+            if not self.enable_category_filtering:
+                gamma_k = torch.ones_like(gamma_k)
+            if not self.enable_occupancy:
+                p_occ = torch.ones_like(p_occ)
+            
+            # Format rotation SSL inputs in float32 outside autocast
+            B = rot_logits_0.shape[0]
+            rot_logits = torch.cat([rot_logits_0, rot_logits_180], dim=0).float()
+            rot_targets = torch.cat([
+                torch.zeros(B, dtype=torch.long, device=rot_logits_0.device),
+                torch.ones(B, dtype=torch.long, device=rot_logits_180.device),
+            ], dim=0)
+            
+            # Compute CAPA-Fi loss outside AMP autocast so logs/epsilons remain numerically stable
+            loss_dict = self.loss_engine(
+                logits=logits_fp32,
+                rot_logits=rot_logits,
+                rot_targets=rot_targets,
+                category_mask=gamma_k.detach(),
+                occupancy_weight=p_occ.detach() if self.enable_occupancy else None,
+                confidence_weight=w_i.detach() if self.enable_confidence_weighting else None,
+            )
+            
+            total_loss_val = loss_dict.get("loss_total", loss_dict["loss"])
             
             # Scaled backward pass, gradient clip & optimization step
             self.optimizer.zero_grad()
@@ -315,6 +317,58 @@ class TargetAdaptationTrainer:
             print(f"  Category Filtering: {self.enable_category_filtering} | Occ Gating: {self.enable_occupancy}")
             print(f"=======================================================\n")
         
+        rot_warmup_epochs = int(self.config.get("rot_warmup_epochs", 2))
+        if (
+            self.enable_rotation_loss
+            and self.method != "shot"
+            and rot_warmup_epochs > 0
+            and hasattr(self.model, "backbone")
+            and hasattr(self.model, "rot_head")
+        ):
+            warmup_lr = max(5e-4, float(self.rot_lr))
+            rot_warmup_params = [p for p in self.model.rot_head.parameters() if p.requires_grad]
+            if rot_warmup_params:
+                warmup_opt = torch.optim.AdamW(
+                    rot_warmup_params,
+                    lr=warmup_lr,
+                    weight_decay=float(self.config.get("weight_decay", 1.0e-4)),
+                )
+                self.model.backbone.eval()
+                self.model.rot_head.train()
+                for w_ep in range(1, rot_warmup_epochs + 1):
+                    warmup_loss_sum = 0.0
+                    warmup_batches = 0
+                    for batch in target_loader:
+                        x_target = self._extract_x_target(batch).to(self.device)
+                        x_target_180 = torch.flip(x_target, dims=[-1])
+                        with torch.no_grad():
+                            with torch.amp.autocast("cuda", enabled=self.use_amp):
+                                z0 = self.model.backbone(x_target)
+                                z1 = self.model.backbone(x_target_180)
+                        z0_fp32 = z0.float().detach()
+                        z1_fp32 = z1.float().detach()
+                        r0 = self.model.forward_rotation(z0_fp32)
+                        r1 = self.model.forward_rotation(z1_fp32)
+                        B = r0.shape[0]
+                        rot_logits_w = torch.cat([r0, r1], dim=0).float()
+                        rot_targets_w = torch.cat([
+                            torch.zeros(B, dtype=torch.long, device=self.device),
+                            torch.ones(B, dtype=torch.long, device=self.device),
+                        ], dim=0)
+                        rot_loss_w = nn.functional.cross_entropy(rot_logits_w, rot_targets_w)
+                        warmup_opt.zero_grad()
+                        rot_loss_w.backward()
+                        torch.nn.utils.clip_grad_norm_(rot_warmup_params, max_norm=1.0)
+                        warmup_opt.step()
+
+                        warmup_loss_sum += rot_loss_w.item()
+                        warmup_batches += 1
+                        if limit_batches is not None and warmup_batches >= limit_batches:
+                            break
+                    avg_warmup_loss = warmup_loss_sum / max(warmup_batches, 1)
+                    if verbose:
+                        print(f"[Rot Warmup {w_ep:02d}/{rot_warmup_epochs:02d}] Loss: {avg_warmup_loss:.4f} | LR: {warmup_lr:.2e}")
+
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             self.optimizer, T_max=total_epochs, eta_min=1e-6
         )
@@ -347,6 +401,19 @@ class TargetAdaptationTrainer:
                     f"Temp: {current_temp:.3f} | "
                     f"LR: {current_lr:.2e}"
                 )
+
+        # Print final EMA mu and gamma_k vectors rounded to 3 decimals
+        if hasattr(self.mask_engine, "mu"):
+            mu_vec = self.mask_engine.mu.detach().cpu()
+            tau_thresh = getattr(self.mask_engine, "tau_thresh", 0.05)
+            tau_temp = max(getattr(self.mask_engine, "tau_temp", 0.04), 1e-4)
+            gamma_vec = torch.ones_like(mu_vec)
+            if mu_vec.shape[0] == 7:
+                gamma_vec[1:] = torch.sigmoid((mu_vec[1:] - tau_thresh) / tau_temp)
+            else:
+                gamma_vec = torch.sigmoid((mu_vec - tau_thresh) / tau_temp)
+            print(f"[Final EMA mu]  {[round(float(v), 3) for v in mu_vec.tolist()]}")
+            print(f"[Final gamma_k] {[round(float(v), 3) for v in gamma_vec.tolist()]}")
         
         # Save adapted checkpoint if path specified
         if save_path:

@@ -103,37 +103,58 @@ class CategoryMaskEngine(nn.Module):
         return self.tau_temp
 
     @torch.no_grad()
+    def _update_ema_from_act_probs(self, act_probs: torch.Tensor, threshold: float) -> None:
+        """
+        Update EMA class presence vector (mu) via soft occupancy-weighted probability averaging.
+
+        Args:
+            act_probs: Active class probabilities of shape [B, M, K].
+            threshold: tau_conf cutoff gating per-slot occupancy probability p_act.
+        """
+        p_act = act_probs.sum(dim=-1)  # [B, M]
+        occ_mask = p_act >= threshold  # [B, M] — tau_conf gates slot occupancy probability p_act
+
+        if occ_mask.any():
+            soft_sum = act_probs[occ_mask].sum(dim=0)  # [K]
+            denom = soft_sum.sum()
+            if denom > 1e-8:
+                norm_act = (soft_sum / denom).to(device=self.mu.device, dtype=self.mu.dtype)
+                if self.num_classes == act_probs.shape[-1] + 1:
+                    freqs = torch.empty_like(self.mu)
+                    freqs[0] = 1.0
+                    freqs[1:] = norm_act
+                else:
+                    freqs = norm_act[:self.num_classes]
+                self.mu = self.momentum * self.mu + (1.0 - self.momentum) * freqs
+
+    @torch.no_grad()
     def update_mask(self, logits: torch.Tensor):
+        """
+        Update category presence mask gamma_k using logits [B, M, K+1].
+        tau_conf gates slot occupancy probability p_act = sum_{k=1..K} p_k.
+        """
         if self.mu.device != logits.device:
             self.mu = self.mu.to(logits.device)
 
         # logits shape: [B, M, K+1]
         probs = F.softmax(logits, dim=-1)  # [B, M, K+1]
 
-        # Calculate non-background confidence (max probability among activity classes 1..6)
+        # Extract active activity probabilities (Classes 1..K); tau_conf gates occupancy p_act
         act_probs = probs[:, :, 1:]  # [B, M, K]
-        max_act_probs, pred_acts = act_probs.max(dim=-1)  # [B, M]
-        pred_acts = pred_acts + 1  # Shift index to 1..6
-
-        # Gating condition: sample confidence must exceed threshold
-        confident_mask = max_act_probs >= self.tau_conf  # [B, M]
-
-        if confident_mask.any():
-            confident_preds = pred_acts[confident_mask]
-            # Compute batch class occurrence frequencies for confident predictions
-            counts = torch.bincount(confident_preds, minlength=self.num_classes).float()
-            freqs = counts / (confident_mask.sum().float() + 1e-8)
-
-            # Update running EMA means
-            self.mu = self.momentum * self.mu + (1.0 - self.momentum) * freqs.to(self.mu.device)
+        max_act_probs = act_probs.max(dim=-1)[0]  # [B, M]
+        self._update_ema_from_act_probs(act_probs, self.tau_conf)
 
         # Compute dynamic category filtering gamma_k
         # Class 0 (NO_PERSON) is always retained (gamma_0 = 1.0)
         gamma = torch.ones_like(self.mu, device=logits.device)
         # Soft continuous sigmoidal gating: sigma((mu_k - tau_thresh) / tau_temp)
         # Prevents hard step extinction of minority target activities
-        scaled = (self.mu[1:] - self.tau_thresh) / max(self.tau_temp, 1e-4)
-        gamma[1:] = torch.sigmoid(scaled)
+        if self.num_classes == 7:
+            scaled = (self.mu[1:] - self.tau_thresh) / max(self.tau_temp, 1e-4)
+            gamma[1:] = torch.sigmoid(scaled)
+        else:
+            scaled = (self.mu - self.tau_thresh) / max(self.tau_temp, 1e-4)
+            gamma = torch.sigmoid(scaled)
         return gamma, max_act_probs.mean()
 
     @torch.no_grad()
@@ -144,25 +165,15 @@ class CategoryMaskEngine(nn.Module):
         tau_conf: Optional[float] = None,
     ) -> torch.Tensor:
         """
-        Backward-compatible method for callers passing probs or (probs, w_i).
+        Update EMA class presence and compute gamma_k from probabilities [B, M, K+1].
+        tau_conf gates slot occupancy probability p_act = sum_{k=1..K} p_k.
         """
         if self.mu.device != probs.device:
             self.mu = self.mu.to(probs.device)
 
         threshold = tau_conf if tau_conf is not None else self.tau_conf
         act_probs = probs[:, :, 1:] if probs.shape[-1] > 1 else probs
-        max_act_probs, pred_acts = act_probs.max(dim=-1)
-        pred_acts = pred_acts + 1
-
-        confident_mask = max_act_probs >= threshold
-        if confident_mask.any():
-            confident_preds = pred_acts[confident_mask]
-            counts = torch.bincount(confident_preds, minlength=max(self.num_classes, 7)).float()
-            if self.num_classes == 6:
-                freqs = counts[1:7] / (confident_mask.sum().float() + 1e-8)
-            else:
-                freqs = counts[:self.num_classes] / (confident_mask.sum().float() + 1e-8)
-            self.mu = self.momentum * self.mu + (1.0 - self.momentum) * freqs.to(self.mu.device)
+        self._update_ema_from_act_probs(act_probs, threshold)
 
         gamma = torch.ones_like(self.mu, device=probs.device)
         if self.num_classes == 7:
@@ -185,7 +196,7 @@ def compute_weights_and_masks(
     Args:
         logits: (B, M, K+1) — raw classifier output
         mask_engine: stateful CategoryMaskEngine instance
-        tau_conf: threshold for treating a sample as "confident"
+        tau_conf: occupancy probability cutoff (p_act >= tau_conf) for EMA mask updates
     
     Returns:
         (w_i, gamma_k, p_occ)
